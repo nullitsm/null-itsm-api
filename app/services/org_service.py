@@ -218,6 +218,12 @@ def invite_technician(
     ).scalar_one_or_none()
     if existing is not None:
         raise ValueError("A pending invitation already exists for this email in this organization")
+    # Phase 5: seats are reserved at invite time (active memberships +
+    # pending invitations). Accepting later is seat-neutral. LimitExceeded
+    # propagates to the router, which answers 403 with the detail dict.
+    from app.services import subscription_service
+
+    subscription_service.check_limit(session, org.id, "seats", delta=1)
     token = new_opaque_token()
     invitation = Invitation(
         organization_id=org.id,
@@ -265,6 +271,8 @@ def invite_technician(
             },
         },
     )
+    # Phase 5: the seat is reserved now (pending invitation counts).
+    subscription_service.record_usage_event(session, org.id, "seats", 1, "membership.invite")
     return invitation, token, accept_url, delivery
 
 
@@ -527,6 +535,11 @@ def remove_technician(
             "temp_grants_revoked": report["temp_grants_revoked"],
         },
     )
+    # Phase 5: the seat is released (and any cancelled pending invites
+    # release theirs too — live_usage derives the count, this is the feed).
+    from app.services import subscription_service
+
+    subscription_service.record_usage_event(session, org.id, "seats", -1, "membership.remove")
     return {
         "user_id": str(user_id),
         "email": user.email,
@@ -597,6 +610,108 @@ DEFAULT_DEPARTMENTS = ["IT Operations", "Service Desk", "Security"]
 def create_default_departments(session: Session, org_id: uuid.UUID) -> list[Department]:
     """Create the default departments for a newly registered org."""
     return [create_department(session, org_id, name) for name in DEFAULT_DEPARTMENTS]
+
+
+# --- Assignment groups (ticket workstream, migration 0024) ------------------
+# The 12 org-level default assignment groups for a newly provisioned
+# org (spec 6). The old "IT Support" / "End User Support" defaults
+# never existed in the backend — the merge the spec asks for is a
+# frontend concern; here the 12 groups are the single default set.
+# supported_categories are defaults only; org admins edit them.
+DEFAULT_ASSIGNMENT_GROUPS: list[dict] = [
+    {
+        "name": "Service Desk",
+        "description": "First-line support, ticket triage, password assistance, general troubleshooting.",
+        "supported_categories": ["General", "Access & Accounts", "Hardware", "Software"],
+    },
+    {
+        "name": "Endpoint Management",
+        "description": "Laptops, desktops, mobile devices, patching, software deployment, endpoint compliance.",
+        "supported_categories": ["Hardware", "Software", "Patching"],
+    },
+    {
+        "name": "Network Operations",
+        "description": "LAN, WAN, Wi-Fi, VPN, firewalls, DNS, DHCP, connectivity.",
+        "supported_categories": ["Network"],
+    },
+    {
+        "name": "Identity & Access Management",
+        "description": "Active Directory, Entra ID, SSO, MFA, account provisioning, access reviews.",
+        "supported_categories": ["Access & Accounts"],
+    },
+    {
+        "name": "Security Operations",
+        "description": "Security incidents, vulnerability remediation, threat detection, SIEM, endpoint security.",
+        "supported_categories": ["Security"],
+    },
+    {
+        "name": "Systems & Cloud Infrastructure",
+        "description": "Windows/Linux servers, virtualization, cloud platforms, storage, backups.",
+        "supported_categories": ["Software", "Hardware"],
+    },
+    {
+        "name": "Applications & Business Systems",
+        "description": "Enterprise applications, ERP, CRM, integrations, application support.",
+        "supported_categories": ["Software"],
+    },
+    {
+        "name": "Database Administration",
+        "description": "SQL databases, database performance, backups, permissions, recovery.",
+        "supported_categories": ["Database"],
+    },
+    {
+        "name": "Collaboration & Communications",
+        "description": "Microsoft 365, Exchange, Teams, email, telephony, video conferencing.",
+        "supported_categories": ["Software", "Access & Accounts"],
+    },
+    {
+        "name": "IT Infrastructure",
+        "description": "Data centers, hardware infrastructure, cabling, physical technology.",
+        "supported_categories": ["Hardware", "Network"],
+    },
+    {
+        "name": "IT Operations",
+        "description": "Monitoring, scheduled jobs, operational incidents, service availability.",
+        "supported_categories": ["General", "Network"],
+    },
+    {
+        "name": "Change & Release Management",
+        "description": "Change requests, CAB reviews, deployments, release coordination.",
+        "supported_categories": ["Change"],
+    },
+]
+
+
+def create_default_assignment_groups(session: Session, org_id: uuid.UUID) -> list:
+    """Create the 12 default assignment groups for a newly provisioned org.
+
+    Idempotent by (organization_id, name): a group that already exists
+    is skipped, so re-running provisioning (or the migration backfill)
+    never duplicates a group.
+    """
+    from app.models.ticket_workstream import AssignmentGroup
+
+    created = []
+    for spec in DEFAULT_ASSIGNMENT_GROUPS:
+        existing = session.execute(
+            select(AssignmentGroup).where(
+                AssignmentGroup.organization_id == org_id, AssignmentGroup.name == spec["name"]
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            continue
+        group = AssignmentGroup(
+            organization_id=org_id,
+            name=spec["name"],
+            description=spec["description"],
+            supported_categories=list(spec["supported_categories"]),
+            escalation_config={},
+            is_active=True,
+        )
+        session.add(group)
+        session.flush()
+        created.append(group)
+    return created
 
 
 def create_department(session: Session, org_id: uuid.UUID, name: str, description: str = "") -> Department:

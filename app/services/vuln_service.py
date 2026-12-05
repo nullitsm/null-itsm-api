@@ -476,12 +476,12 @@ def create_remediation_ticket(
 ) -> tuple[Ticket, RemediationTicket]:
     """Create a REAL ticket for a finding and link it (caller commits).
 
-    Reuses the existing ticket numbering (``routers.tickets``) and SLA
+    Reuses the existing ticket numbering (``portal_service``) and SLA
     stamping (``sla_service``) — ticket creation is not duplicated here.
     The finding flips to ``in_progress``.
     """
-    from app.routers.tickets import _next_number as _next_ticket_number
     from app.services import sla_service
+    from app.services.portal_service import next_ticket_number as _next_ticket_number
 
     if patch_id is not None:
         patch = session.get(Patch, patch_id)

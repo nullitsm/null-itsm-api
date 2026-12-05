@@ -1,7 +1,7 @@
 """Phase 2 ITSM engine — shared helpers.
 
-Per-organization human-number counters (row-locked, same pattern as
-``app.routers.tickets._next_number``), the org-scoped row loader used
+Per-organization human-number counters (row-locked, via
+``app.services.portal_service.next_ticket_number``), the org-scoped row loader used
 by every ITSM router (cross-org ids are 404, never 403), the
 frequency-based next-run computation for recurring tickets (no
 croniter dependency), and the due-recurring sweep that creates tickets
@@ -146,7 +146,7 @@ def create_ticket_from_template(
     session: Session, org_id: uuid.UUID, template: TicketTemplate, created_by_id: uuid.UUID | None
 ) -> Ticket:
     """Create one ticket from an active template (caller commits)."""
-    from app.routers.tickets import _next_number as _next_ticket_number
+    from app.services.portal_service import next_ticket_number as _next_ticket_number
 
     ticket = Ticket(
         organization_id=org_id,

@@ -42,6 +42,7 @@ from app.security import (
     hash_token,
     issue_platform_access_token,
     issue_platform_mfa_token,
+    issue_platform_password_change_token,
     new_opaque_token,
     new_totp_secret,
     totp_uri,
@@ -49,6 +50,7 @@ from app.security import (
     verify_totp,
 )
 from app.services import email as email_service
+from app.services.auth_service import RefreshTokenReuseError
 
 UTC = timezone.utc
 
@@ -152,10 +154,11 @@ def _set_platform_context(session: Session, platform_user_id: uuid.UUID) -> None
 
 @dataclass
 class PlatformLoginResult:
-    status: str  # "ok" | "mfa_required"
+    status: str  # "ok" | "mfa_required" | "password_change_required"
     access_token: str | None = None
     refresh_token: str | None = None
     mfa_token: str | None = None
+    password_change_token: str | None = None
     platform_user_id: str | None = None
 
 
@@ -224,7 +227,13 @@ def login_platform(
     Denies inactive or unapproved accounts. MFA-enabled users get a
     short-lived MFA token only — no session is created until the
     challenge succeeds.
+
+    Phase 6: the per-account throttle applies here too (same
+    progressive delays as the org login).
     """
+    from app.services import login_throttle
+
+    login_throttle.throttle_before_login(email)
     user = _lookup_platform_user_by_email(session, email)
     if (
         user is None
@@ -232,6 +241,7 @@ def login_platform(
         or user["review_status"] != "approved"
         or not verify_password(password, user["password_hash"])
     ):
+        login_throttle.record_failed_login(email)
         if user is not None:
             _set_platform_context(session, as_uuid(user["id"]))
             write_platform_audit(
@@ -244,10 +254,19 @@ def login_platform(
                 metadata={"reason": "bad credentials or inactive account"},
             )
         raise ValueError("Invalid email or password")
+    login_throttle.clear_failed_logins(email)
     if user["mfa_enabled"]:
         return PlatformLoginResult(
             status="mfa_required",
             mfa_token=issue_platform_mfa_token(user["id"], user["email"]),
+            platform_user_id=str(user["id"]),
+        )
+    # Phase 6: provisioned accounts must change their password before any
+    # session is minted. No access/refresh token is issued here.
+    if user.get("must_change_password"):
+        return PlatformLoginResult(
+            status="password_change_required",
+            password_change_token=issue_platform_password_change_token(user["id"], user["email"]),
             platform_user_id=str(user["id"]),
         )
     return _finish_platform_login(session, user, ip, user_agent)
@@ -279,6 +298,14 @@ def complete_platform_mfa(
         raise ValueError("Invalid MFA code")
     if not user["is_active"] or user["review_status"] != "approved":
         raise ValueError("Invalid MFA code")
+    # Phase 6: the second factor is done; a provisioned password must
+    # still be changed before any session is minted.
+    if user.get("must_change_password"):
+        return PlatformLoginResult(
+            status="password_change_required",
+            password_change_token=issue_platform_password_change_token(user["id"], user["email"]),
+            platform_user_id=str(user["id"]),
+        )
     return _finish_platform_login(session, user, ip, user_agent)
 
 
@@ -290,7 +317,12 @@ def refresh_platform(
 ) -> PlatformLoginResult:
     """Rotate a platform refresh token. The old token is revoked; the new
     access token keeps the session's ``mfa_verified`` value (migration
-    0003), so a refresh never silently gains or loses MFA standing."""
+    0003), so a refresh never silently gains or loses MFA standing.
+
+    Phase 6 reuse detection (same as the org domain): a ROTATED token
+    presented again past the grace window is treated as theft and the
+    whole session family is revoked; a presentation inside the grace
+    window is a concurrent client retry (plain 401)."""
     found = _lookup_platform_session_by_token(session, refresh_token)
     if found is None:
         raise ValueError("Invalid or expired refresh token")
@@ -298,9 +330,29 @@ def refresh_platform(
     _set_platform_context(session, platform_user_id)
     row = session.get(PlatformSession, as_uuid(found["id"]))
     if row is None or row.revoked_at is not None or row.expires_at < _now():
+        if row is not None and row.revoked_at is not None and row.revoked_reason == "rotated":
+            settings = get_settings()
+            age_seconds = (_now() - row.revoked_at).total_seconds()
+            if age_seconds > settings.refresh_reuse_grace_seconds:
+                revoked = revoke_all_platform_sessions(session, row.platform_user_id)
+                write_platform_audit(
+                    session,
+                    actor_id=row.platform_user_id,
+                    action=audit_mod.PLATFORM_AUTH_SESSION_REVOKED,
+                    resource_type="session",
+                    resource_id=str(row.id),
+                    outcome="success",
+                    metadata={"reason": "refresh_token_reuse", "revoked_sessions": revoked},
+                )
+                # The family is revoked; raise the dedicated error so
+                # the router commits before returning 401 (get_db rolls
+                # back on exceptions — a plain ValueError would discard
+                # the revocation).
+                raise RefreshTokenReuseError("Invalid or expired refresh token")
         raise ValueError("Invalid or expired refresh token")
     mfa_verified = bool(row.mfa_verified)
     row.revoked_at = _now()
+    row.revoked_reason = "rotated"
     user = session.get(PlatformUser, row.platform_user_id)
     if user is None or not user.is_active or user.review_status != "approved":
         raise ValueError("Invalid or expired refresh token")
@@ -322,6 +374,53 @@ def refresh_platform(
     )
 
 
+def revoke_all_platform_sessions(session: Session, platform_user_id: uuid.UUID) -> int:
+    """Revoke every live platform refresh session for a user. Returns the
+    count revoked. Used after a forced password change so a session
+    minted with the old password cannot survive it."""
+    rows = session.execute(
+        select(PlatformSession).where(
+            PlatformSession.platform_user_id == platform_user_id, PlatformSession.revoked_at.is_(None)
+        )
+    ).scalars()
+    count = 0
+    for row in rows:
+        row.revoked_at = _now()
+        row.revoked_reason = "revoked"
+        count += 1
+    return count
+
+
+def change_platform_password(session: Session, password_change_token: str, new_password: str) -> None:
+    """Complete a forced platform password change (Phase 6). Same
+    single-use semantics as the org-domain :func:`change_password` in
+    ``app.services.auth_service``: the token authorises exactly this
+    call, the flag is cleared, and every session is revoked."""
+    from app.security import decode_local_token
+
+    claims = decode_local_token(password_change_token, expected_type="platform_password_change")
+    user = _lookup_platform_user_by_email(session, claims.email)
+    if user is None or str(user["id"]) != claims.sub:
+        raise ValueError("Invalid password change token")
+    if not user.get("must_change_password"):
+        raise ValueError("Password change is not required")
+    _set_platform_context(session, as_uuid(user["id"]))
+    row = session.get(PlatformUser, as_uuid(user["id"]))
+    if row is None:
+        raise ValueError("Invalid password change token")
+    row.password_hash = hash_password(new_password)
+    row.must_change_password = False
+    revoke_all_platform_sessions(session, row.id)
+    write_platform_audit(
+        session,
+        actor_id=row.id,
+        action=audit_mod.PLATFORM_AUTH_PASSWORD_CHANGED,
+        resource_type="platform_user",
+        resource_id=str(row.id),
+        outcome="success",
+    )
+
+
 def logout_platform(session: Session, refresh_token: str, platform_user_id: uuid.UUID) -> None:
     found = _lookup_platform_session_by_token(session, refresh_token)
     if found is None:
@@ -330,6 +429,7 @@ def logout_platform(session: Session, refresh_token: str, platform_user_id: uuid
     row = session.get(PlatformSession, as_uuid(found["id"]))
     if row is not None and row.platform_user_id == platform_user_id:
         row.revoked_at = _now()
+        row.revoked_reason = "logged_out"
         write_platform_audit(
             session,
             actor_id=platform_user_id,
@@ -389,7 +489,9 @@ def platform_user_role_names(session: Session, platform_user_id: uuid.UUID) -> l
     return [r.name for r in platform_user_roles(session, platform_user_id)]
 
 
-def create_platform_user(session: Session, actor, email: str, full_name: str, password: str) -> PlatformUser:
+def create_platform_user(
+    session: Session, actor, email: str, full_name: str, password: str, must_change_password: bool = False
+) -> PlatformUser:
     if _lookup_platform_user_by_email(session, email) is not None:
         raise ValueError(f"Platform user '{email}' already exists")
     user = PlatformUser(
@@ -399,6 +501,11 @@ def create_platform_user(session: Session, actor, email: str, full_name: str, pa
         password_hash=hash_password(password),
         source="invited",
         review_status="approved",
+        # Phase 6: when an admin chooses the password (the directory
+        # create endpoint), the new admin must change it on first sign-in.
+        # Invitation acceptance passes the default False — the invitee
+        # chose their own password.
+        must_change_password=must_change_password,
     )
     session.add(user)
     session.flush()

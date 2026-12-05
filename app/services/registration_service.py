@@ -38,8 +38,15 @@ def register_organization(
     admin_name: str,
     admin_email: str,
     password: str,
+    must_change_password: bool = False,
 ) -> tuple[Organization, User]:
-    """Register a new organization + its first administrator."""
+    """Register a new organization + its first administrator.
+
+    ``must_change_password`` is True when the password was chosen by
+    someone else (platform provisioning): the new admin must change it
+    on first sign-in. Public self-registration passes False — the admin
+    chose their own password.
+    """
     admin_email = admin_email.strip().lower()
     org_email = org_email.strip().lower()
     # Raw ORM reads are RLS-filtered with no context set: resolve the
@@ -61,6 +68,7 @@ def register_organization(
         full_name=admin_name.strip(),
         password_hash=hash_password(password),
         email_verified=True,
+        must_change_password=must_change_password,
     )
     session.add(admin)
     session.flush()
@@ -73,6 +81,14 @@ def register_organization(
     session.flush()
 
     org_service.create_default_departments(session, org.id)
+    # Ticket workstream: the 12 default assignment groups.
+    org_service.create_default_assignment_groups(session, org.id)
+
+    # Phase 5: every registered org starts on the Starter trial (14
+    # days). Trial assignment never touches the platform domain.
+    from app.services import subscription_service
+
+    subscription_service.ensure_trial_subscription(session, org.id)
 
     session.add(
         OrgOnboarding(
@@ -105,4 +121,11 @@ def register_organization(
             "size": org_size,
         },
     )
+    # Flush here, while the session is still scoped to the new org:
+    # the session runs with autoflush=False, so without this the audit
+    # row (and the trial/onboarding rows) would only flush at the
+    # caller's commit — after a platform caller has restored the
+    # platform (empty-org) context, and the audit INSERT would violate
+    # the audit_logs RLS policy.
+    session.flush()
     return org, admin

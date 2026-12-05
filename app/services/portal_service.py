@@ -57,22 +57,27 @@ def issue_portal_access_token(user_id, org_id, email: str) -> str:
     return jwt.encode(claims, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
-def authenticate_portal_user(session: Session, email: str, password: str) -> tuple[dict, Membership]:
-    """Authenticate by email/password via the auth service lookup path.
-
-    Returns (user_row, membership). The caller picks the organization:
-    an explicit org is honoured only with an active membership there,
-    otherwise the earliest active membership wins. MFA-enabled users
-    cannot use the portal password flow — they must complete MFA via
-    the main login (the portal has no MFA challenge step).
-    Raises ValueError on bad credentials / no membership.
-    """
+def verify_portal_password(session: Session, email: str, password: str) -> dict | None:
+    """Password check only. Returns the user row dict, or None on bad
+    credentials / inactive account. The caller decides what to do next
+    (MFA challenge, org resolution) and whether the failure counts
+    toward the per-account login throttle."""
     user = auth_service._lookup_user_by_email(session, email)
     if user is None or not user["is_active"] or not verify_password(password, user["password_hash"]):
-        raise ValueError("Invalid email or password")
-    if user["mfa_enabled"]:
-        raise ValueError("MFA is enabled — complete MFA via the main login")
-    user_id = as_uuid(user["id"])
+        return None
+    return user
+
+
+def resolve_portal_org(session: Session, user_id: uuid.UUID, requested_org_id: uuid.UUID | None) -> uuid.UUID:
+    """Resolve the portal organization for a verified user.
+
+    An explicit org is honoured only with an active membership there;
+    otherwise the earliest active membership wins. Suspended
+    organizations are invisible to the portal on BOTH paths (Phase 5
+    rule — the old explicit-org path did not check suspension).
+    Raises ValueError when the user has no usable organization.
+    """
+    user_id = as_uuid(user_id)
     set_rls_context(session, None, user_id)
     memberships = list(
         session.execute(
@@ -83,7 +88,40 @@ def authenticate_portal_user(session: Session, email: str, password: str) -> tup
     )
     if not memberships:
         raise ValueError("No active membership in any organization")
-    return user, memberships[0]
+    if requested_org_id is not None:
+        if not any(m.organization_id == requested_org_id for m in memberships):
+            raise ValueError("No active membership in this organization")
+        org_id = requested_org_id
+    else:
+        orgs = session.execute(
+            select(Organization).where(Organization.id.in_([m.organization_id for m in memberships]))
+        ).scalars()
+        active_ids = {o.id for o in orgs if o.is_active}
+        active = [m for m in memberships if m.organization_id in active_ids]
+        if not active:
+            raise ValueError("This organization is suspended — contact NULL support")
+        org_id = active[0].organization_id
+    org = session.execute(select(Organization).where(Organization.id == org_id)).scalar_one_or_none()
+    if org is None or not org.is_active:
+        raise ValueError("This organization is suspended — contact NULL support")
+    return org_id
+
+
+def complete_portal_mfa(session: Session, mfa_token: str, code: str) -> dict:
+    """Verify the TOTP code for a pending portal MFA login.
+
+    Mirrors ``auth_service.complete_mfa`` without minting the session:
+    the caller resolves the org and issues the portal session. Raises
+    ValueError on a bad/expired token, unknown user, missing MFA secret,
+    or wrong code.
+    """
+    from app.security import decode_local_token, verify_totp
+
+    claims = decode_local_token(mfa_token, expected_type="mfa")
+    user = auth_service._lookup_user_by_email(session, claims.email)
+    if user is None or not user["mfa_secret"] or not verify_totp(user["mfa_secret"], code):
+        raise ValueError("Invalid MFA code")
+    return user
 
 
 def load_portal_permissions(session: Session, user_id: uuid.UUID, org_id: uuid.UUID) -> set[str]:
@@ -109,8 +147,9 @@ def portal_token_hash(token: str) -> str:
 def next_ticket_number(session: Session, org_id: uuid.UUID) -> str:
     """Per-org ticket number (INC-000001, ...) via a row-locked counter.
 
-    Mirrors routers/tickets._next_number (the router is not imported —
-    services must not depend on routers).
+    The canonical numbering function — the ticket router and every
+    service that creates tickets use this one (services must not
+    import routers).
     """
     counter = session.execute(
         select(TicketCounter).where(TicketCounter.organization_id == org_id).with_for_update()

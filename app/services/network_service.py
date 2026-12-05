@@ -763,7 +763,13 @@ def snmp_sysdescr(host: str, community: str = "public", timeout: int = 2) -> str
 
         iterator = getCmd(
             SnmpEngine(),
-            CommunityData(community, mpModel=1),
+            # B508 triaged: SNMPv2c is what network discovery can use —
+            # most devices are not configured for SNMPv3, and this is a
+            # best-effort read-only sysDescr enrichment (never blocking,
+            # community string supplied by the operator and stored
+            # encrypted). SNMPv3 support is a future enhancement, not a
+            # code defect.
+            CommunityData(community, mpModel=1),  # nosec B508
             UdpTransportTarget((host, 161), timeout=timeout, retries=0),
             ContextData(),
             ObjectType(ObjectIdentity("SNMPv2-MIB", "sysDescr", 0)),

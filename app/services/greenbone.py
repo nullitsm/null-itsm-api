@@ -1,11 +1,12 @@
 """Pure-Python Greenbone Management Protocol (GMP) client.
 
 No ``gvm-tools`` / Greenbone package is installed in this environment, so
-the client speaks GMP directly over TLS with the standard library only
-(``ssl`` + ``socket`` + ``xml.etree``). It never invents results: every
-failure to connect, authenticate, or parse a response raises
-:class:`GreenboneError`, and callers must surface that honestly
-("engine unreachable" / "engine authentication failed").
+the client speaks GMP directly over TLS with the standard library
+(``ssl`` + ``socket``) plus ``defusedxml`` for response parsing. It
+never invents results: every failure to connect, authenticate, or
+parse a response raises :class:`GreenboneError`, and callers must
+surface that honestly ("engine unreachable" / "engine authentication
+failed").
 
 Protocol notes
 --------------
@@ -32,9 +33,16 @@ from __future__ import annotations
 
 import socket
 import ssl
-import xml.etree.ElementTree as ET
 from typing import Callable
 from xml.sax.saxutils import escape
+
+# Phase 6: responses come from a network peer (the scanner), so they
+# are parsed with defusedxml, not xml.etree — stdlib ElementTree does
+# not protect against entity-expansion (billion-laughs) denial of
+# service. EntitiesForbidden is raised for a hostile document and is
+# treated as a parse failure, same as ParseError.
+from defusedxml import ElementTree as ET
+from defusedxml.common import EntitiesForbidden
 
 # Standard Greenbone scan config: "Full and Fast".
 FULL_AND_FAST_CONFIG_ID = "daba56c8-73ec-11df-a475-002264764cea"
@@ -144,7 +152,7 @@ class GreenboneClient:
                 buf += chunk
                 try:
                     return ET.fromstring(buf)
-                except ET.ParseError:
+                except (ET.ParseError, EntitiesForbidden):
                     if len(buf) > 64 * 1024 * 1024:
                         raise GreenboneError("engine response exceeded 64 MiB without parsing as XML")
                     continue

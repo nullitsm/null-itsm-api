@@ -29,6 +29,7 @@ from app.security import (
     issue_access_token,
     issue_mfa_token,
     issue_org_select_token,
+    issue_password_change_token,
     new_opaque_token,
     new_totp_secret,
     totp_uri,
@@ -40,13 +41,33 @@ from app.services import email as email_service
 UTC = timezone.utc
 
 
+class SuspendedOrganizationError(Exception):
+    """The target organization is suspended (Phase 5 tenant suspension).
+
+    Deliberately NOT a ValueError: the auth router maps ValueError to
+    401, but a suspended org is an authenticated user hitting a 403.
+    """
+
+
+class RefreshTokenReuseError(ValueError):
+    """A rotated refresh token was presented past the grace window.
+
+    The session family has ALREADY been revoked and the event audited
+    by the time this is raised. The router must COMMIT before returning
+    401: ``get_db`` rolls back on exceptions, and the revocation must
+    survive the error path that reports it. A plain ValueError would
+    silently discard the revocation.
+    """
+
+
 @dataclass
 class LoginResult:
-    status: str  # "ok" | "mfa_required" | "org_required" | "no_org"
+    status: str  # "ok" | "mfa_required" | "org_required" | "no_org" | "password_change_required"
     access_token: str | None = None
     refresh_token: str | None = None
     mfa_token: str | None = None
     org_select_token: str | None = None
+    password_change_token: str | None = None
     user_id: str | None = None
     organizations: list[dict] | None = None
 
@@ -112,6 +133,17 @@ def _active_memberships(session: Session, user_id: uuid.UUID) -> list[Membership
     )
 
 
+def _only_active_orgs(session: Session, memberships: list[Membership]) -> list[Membership]:
+    """Drop memberships whose organization is suspended (Phase 5)."""
+    if not memberships:
+        return []
+    orgs = session.execute(
+        select(Organization).where(Organization.id.in_([m.organization_id for m in memberships]))
+    ).scalars()
+    active_ids = {o.id for o in orgs if o.is_active}
+    return [m for m in memberships if m.organization_id in active_ids]
+
+
 def _create_session(
     session: Session, user_id: uuid.UUID, org_id: uuid.UUID, ip: str | None, user_agent: str | None
 ) -> tuple[str, AuthSession]:
@@ -133,6 +165,10 @@ def _finish_login(
     session: Session, user: dict, org_id: uuid.UUID, ip: str | None, user_agent: str | None
 ) -> LoginResult:
     _set_context(session, org_id, as_uuid(user["id"]))
+    # Phase 5: never mint a session for a suspended organization.
+    org = session.get(Organization, org_id)
+    if org is not None and not org.is_active:
+        raise SuspendedOrganizationError("This organization is suspended — contact NULL support")
     refresh_token, _ = _create_session(session, as_uuid(user["id"]), org_id, ip, user_agent)
     access_token = issue_access_token(user["id"], str(org_id), user["email"])
     session.execute(
@@ -152,9 +188,19 @@ def _finish_login(
 
 
 def login(session: Session, email: str, password: str, ip: str | None, user_agent: str | None) -> LoginResult:
-    """Authenticate by email/password. MFA and multi-org are handled here."""
+    """Authenticate by email/password. MFA and multi-org are handled here.
+
+    Phase 6: the per-account throttle sleeps the progressive delay
+    BEFORE the password check (the attacker pays without learning
+    whether the account exists), a failed attempt is counted, and a
+    successful password clears the counter.
+    """
+    from app.services import login_throttle
+
+    login_throttle.throttle_before_login(email)
     user = _lookup_user_by_email(session, email)
     if user is None or not user["is_active"] or not verify_password(password, user["password_hash"]):
+        login_throttle.record_failed_login(email)
         # Failed login is audited only when the user exists and has an org
         # (no user enumeration: the response is identical either way).
         if user is not None:
@@ -169,12 +215,22 @@ def login(session: Session, email: str, password: str, ip: str | None, user_agen
                 metadata={"reason": "bad credentials"},
             )
         raise ValueError("Invalid email or password")
+    login_throttle.clear_failed_logins(email)
 
     _set_context(session, None, as_uuid(user["id"]))
     if user["mfa_enabled"]:
         return LoginResult(
             status="mfa_required",
             mfa_token=issue_mfa_token(user["id"], user["email"]),
+            user_id=str(user["id"]),
+        )
+
+    # Phase 6: provisioned accounts must change their password before any
+    # session is minted. No access/refresh token is issued here.
+    if user.get("must_change_password"):
+        return LoginResult(
+            status="password_change_required",
+            password_change_token=issue_password_change_token(user["id"], user["email"]),
             user_id=str(user["id"]),
         )
 
@@ -187,10 +243,15 @@ def login(session: Session, email: str, password: str, ip: str | None, user_agen
             access_token=issue_access_token(user["id"], None, user["email"]),
             user_id=str(user["id"]),
         )
-    if len(memberships) == 1:
-        return _finish_login(session, user, memberships[0].organization_id, ip, user_agent)
+    # Phase 5: suspended organizations are invisible at login; a user
+    # whose only memberships are suspended gets a 403, not a token.
+    active = _only_active_orgs(session, memberships)
+    if not active:
+        raise SuspendedOrganizationError("This organization is suspended — contact NULL support")
+    if len(active) == 1:
+        return _finish_login(session, user, active[0].organization_id, ip, user_agent)
     orgs = session.execute(
-        select(Organization).where(Organization.id.in_([m.organization_id for m in memberships]))
+        select(Organization).where(Organization.id.in_([m.organization_id for m in active]))
     ).scalars()
     return LoginResult(
         status="org_required",
@@ -228,6 +289,14 @@ def complete_mfa(session: Session, mfa_token: str, code: str, ip: str | None, us
             )
         raise ValueError("Invalid MFA code")
     _set_context(session, None, as_uuid(user["id"]))
+    # Phase 6: the second factor is done; a provisioned password must
+    # still be changed before any session is minted.
+    if user.get("must_change_password"):
+        return LoginResult(
+            status="password_change_required",
+            password_change_token=issue_password_change_token(user["id"], user["email"]),
+            user_id=str(user["id"]),
+        )
     memberships = _active_memberships(session, as_uuid(user["id"]))
     if not memberships:
         return LoginResult(
@@ -235,10 +304,14 @@ def complete_mfa(session: Session, mfa_token: str, code: str, ip: str | None, us
             access_token=issue_access_token(user["id"], None, user["email"]),
             user_id=str(user["id"]),
         )
-    if len(memberships) == 1:
-        return _finish_login(session, user, memberships[0].organization_id, ip, user_agent)
+    # Phase 5: suspended organizations are invisible at login.
+    active = _only_active_orgs(session, memberships)
+    if not active:
+        raise SuspendedOrganizationError("This organization is suspended — contact NULL support")
+    if len(active) == 1:
+        return _finish_login(session, user, active[0].organization_id, ip, user_agent)
     orgs = session.execute(
-        select(Organization).where(Organization.id.in_([m.organization_id for m in memberships]))
+        select(Organization).where(Organization.id.in_([m.organization_id for m in active]))
     ).scalars()
     return LoginResult(
         status="org_required",
@@ -293,7 +366,18 @@ def _lookup_session_by_token(session: Session, refresh_token: str) -> dict | Non
 
 
 def refresh(session: Session, refresh_token: str, ip: str | None, user_agent: str | None) -> LoginResult:
-    """Rotate a refresh token. The old token is revoked; a new pair is issued."""
+    """Rotate a refresh token. The old token is revoked; a new pair is issued.
+
+    Phase 6 reuse detection: a ROTATED token presented again is either
+    a concurrent client retry (the rotation just happened — plain 401)
+    or theft (the token was stolen and already used, and the legitimate
+    holder is now presenting the stale copy). Past the grace window it
+    is treated as theft: the whole session family is revoked and the
+    event is audited, so the thief's live session dies with it.
+    Tokens revoked for other reasons (logout, admin revocation) are
+    plain rejections — only rotation implies a live replacement token
+    exists that could belong to a thief.
+    """
     found = _lookup_session_by_token(session, refresh_token)
     if found is None:
         raise ValueError("Invalid or expired refresh token")
@@ -303,9 +387,35 @@ def refresh(session: Session, refresh_token: str, ip: str | None, user_agent: st
     _set_context(session, as_uuid(found["organization_id"]), as_uuid(found["user_id"]))
     row = session.get(AuthSession, as_uuid(found["id"]))
     if row is None or row.revoked_at is not None or row.expires_at < _now():
+        if row is not None and row.revoked_at is not None and row.revoked_reason == "rotated":
+            settings = get_settings()
+            age_seconds = (_now() - row.revoked_at).total_seconds()
+            if age_seconds > settings.refresh_reuse_grace_seconds:
+                revoked = revoke_all_sessions(session, row.user_id)
+                audit_mod.write_audit(
+                    session,
+                    organization_id=row.organization_id,
+                    actor_id=row.user_id,
+                    action=audit_mod.AUTH_SESSION_REVOKED,
+                    resource_type="session",
+                    resource_id=str(row.id),
+                    outcome="success",
+                    metadata={"reason": "refresh_token_reuse", "revoked_sessions": revoked},
+                )
+                # The family is revoked; raise the dedicated error so
+                # the router commits before returning 401 (get_db rolls
+                # back on exceptions — a plain ValueError would discard
+                # the revocation).
+                raise RefreshTokenReuseError("Invalid or expired refresh token")
         raise ValueError("Invalid or expired refresh token")
     _set_context(session, row.organization_id, row.user_id)
+    # Phase 5: belt-and-braces — suspension revokes sessions, but a
+    # token minted before the suspension must not refresh either.
+    _org = session.get(Organization, row.organization_id)
+    if _org is not None and not _org.is_active:
+        raise SuspendedOrganizationError("This organization is suspended — contact NULL support")
     row.revoked_at = _now()
+    row.revoked_reason = "rotated"
     user = session.get(User, row.user_id)
     if user is None or not user.is_active:
         raise ValueError("Invalid or expired refresh token")
@@ -331,6 +441,7 @@ def logout(session: Session, refresh_token: str, user_id: uuid.UUID, org_id: uui
     if row is not None and row.user_id == user_id and row.organization_id == org_id:
         _set_context(session, org_id, user_id)
         row.revoked_at = _now()
+        row.revoked_reason = "logged_out"
         audit_mod.write_audit(
             session,
             organization_id=org_id,
@@ -349,6 +460,7 @@ def revoke_all_sessions(session: Session, user_id: uuid.UUID) -> int:
     count = 0
     for row in rows:
         row.revoked_at = _now()
+        row.revoked_reason = "revoked"
         count += 1
     return count
 
@@ -402,8 +514,10 @@ def request_password_reset(session: Session, email: str) -> None:
             expires_at=_now() + timedelta(minutes=settings.password_reset_minutes),
         )
     )
-    # The reset URL is delivered by email; the token is never logged.
-    email_service.send_password_reset_email(email, "https://app.nullitsm.example/reset?token=REDACTED")
+    # The reset URL is delivered by email; the token is never logged
+    # (deliver_email logs token-bearing bodies redacted in dev mode).
+    reset_url = f"{settings.app_url}/reset-password?token={token}"
+    email_service.send_password_reset_email(email, reset_url)
     _audit_if_org(
         session,
         as_uuid(user["id"]),
@@ -433,6 +547,9 @@ def reset_password(session: Session, token: str, new_password: str) -> None:
         raise ValueError("Invalid or expired reset token")
     _set_context(session, _first_org_id(session, user.id), user.id)
     user.password_hash = hash_password(new_password)
+    # A user who resets their own password has chosen it themselves, so
+    # any outstanding change requirement is satisfied.
+    user.must_change_password = False
     reset.used_at = _now()
     revoke_all_sessions(session, user.id)
     _audit_if_org(
@@ -441,6 +558,45 @@ def reset_password(session: Session, token: str, new_password: str) -> None:
         audit_mod.AUTH_PASSWORD_RESET_COMPLETED,
         "user",
         str(user.id),
+    )
+
+
+def change_password(session: Session, password_change_token: str, new_password: str) -> None:
+    """Complete a forced password change (Phase 6).
+
+    The caller holds a short-lived ``password_change`` token issued by
+    :func:`login`/:func:`complete_mfa` to an account flagged
+    ``must_change_password``. The token is NOT a session: it authorises
+    exactly this call. The change is single-use — the flag is cleared
+    and every session revoked, so a replayed token finds the flag clear
+    and fails.
+    """
+    from app.security import decode_local_token
+
+    claims = decode_local_token(password_change_token, expected_type="password_change")
+    user = _lookup_user_by_email(session, claims.email)
+    if user is None or str(user["id"]) != claims.sub:
+        raise ValueError("Invalid password change token")
+    if not user.get("must_change_password"):
+        raise ValueError("Password change is not required")
+    # Scope to the user FIRST (no org yet): with no context the
+    # membership SELECT policy hides every row and _first_org_id
+    # returns None, which would leave the audit write without an org
+    # (same ordering as reset_password).
+    _set_context(session, None, as_uuid(user["id"]))
+    row = session.get(User, as_uuid(user["id"]))
+    if row is None:
+        raise ValueError("Invalid password change token")
+    _set_context(session, _first_org_id(session, row.id), row.id)
+    row.password_hash = hash_password(new_password)
+    row.must_change_password = False
+    revoke_all_sessions(session, row.id)
+    _audit_if_org(
+        session,
+        row.id,
+        audit_mod.AUTH_PASSWORD_CHANGED,
+        "user",
+        str(row.id),
     )
 
 
