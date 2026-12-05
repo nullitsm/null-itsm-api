@@ -31,6 +31,10 @@ os.environ["NULL_ENV"] = "test"
 os.environ["NULL_JWT_SECRET"] = "test-only-jwt-secret-for-pytest"
 os.environ["NULL_DATABASE_URL"] = TEST_APP_URL
 os.environ["NULL_DATABASE_OWNER_URL"] = TEST_OWNER_URL
+# Phase 6: the per-account login throttle is disabled suite-wide (its
+# progressive delays would slow the suite); the throttle tests enable
+# it explicitly by flipping the cached settings flag.
+os.environ["NULL_LOGIN_THROTTLE_ENABLED"] = "false"
 
 
 def _setup_database() -> None:

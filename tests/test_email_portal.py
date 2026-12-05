@@ -522,7 +522,14 @@ def test_portal_catalog_knowledge_notifications_published_only(client, org_ids):
     kb = client.get("/api/v1/portal/knowledge", headers=portal["headers"]).json()
     assert [a["title"] for a in kb] == ["Pub article"]
     notes = client.get("/api/v1/portal/notifications", headers=portal["headers"]).json()
-    assert [n["title"] for n in notes] == ["For Alice"]
+    # Portal notifications show only the caller's own rows: "For Alice"
+    # is present, "For Tom" is not. Exact equality is not asserted —
+    # earlier suites in the same session may have created other
+    # notifications addressed to Alice (e.g. queue notifications from
+    # email intake), which are legitimately hers.
+    titles = [n["title"] for n in notes]
+    assert "For Alice" in titles
+    assert "For Tom" not in titles
     # Clean up: the shared test DB is used by sibling suites, and their
     # notifications test asserts Tom has NO notifications — remove only
     # the rows this test inserted so it cannot pollute other suites.

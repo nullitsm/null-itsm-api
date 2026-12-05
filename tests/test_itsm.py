@@ -412,8 +412,14 @@ def test_notifications_own_only_and_mark_read(client, acme_admin, acme_tech, org
     assert len(mine) >= 2
     assert all(n["user_id"] == me["user_id"] for n in mine)
     assert all(n["read_at"] is None for n in mine)
-    # Another user in the same org sees none of Alice's notifications.
-    assert client.get("/api/v1/notifications", headers=acme_tech["headers"]).json() == []
+    # Another user in the same org sees none of Alice's notifications
+    # (they may have their own — e.g. a queue notification addressed
+    # to them — but never Alice's).
+    tech_me = client.get("/api/v1/auth/me", headers=acme_tech["headers"]).json()
+    tech_mine = client.get("/api/v1/notifications", headers=acme_tech["headers"]).json()
+    assert all(n["user_id"] == tech_me["user_id"] for n in tech_mine)
+    alice_ids = {n["id"] for n in mine}
+    assert not any(n["id"] in alice_ids for n in tech_mine)
 
     first = mine[0]
     read = client.post(f"/api/v1/notifications/{first['id']}/read", headers=acme_admin["headers"])

@@ -63,6 +63,29 @@ def _platform_login(client, email: str, password: str = DEV_PASSWORD) -> dict:
     return resp.json()
 
 
+# Password a directory-created platform user is changed TO in tests
+# that need a signed-in session (Phase 6 forced-change flow).
+CHANGED_PASSWORD = "ChangedPass123!@#"
+
+
+def _platform_login_after_provisioning(client, email: str, old_password: str = DEV_PASSWORD) -> dict:
+    """Sign in as a directory-created platform user: complete the Phase 6
+    forced password change (the password was chosen by another admin),
+    then sign in with the new password. Returns the final login dict."""
+    pending = client.post(PLATFORM_LOGIN, json={"email": email, "password": old_password})
+    assert pending.status_code == 200, pending.text
+    assert pending.json()["status"] == "password_change_required", pending.json()
+    change = client.post(
+        "/api/v1/platform/auth/password-change",
+        json={
+            "password_change_token": pending.json()["password_change_token"],
+            "new_password": CHANGED_PASSWORD,
+        },
+    )
+    assert change.status_code == 200, change.text
+    return _platform_login(client, email, password=CHANGED_PASSWORD)
+
+
 def _headers(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
@@ -319,7 +342,10 @@ def test_platform_admin_directory(client, platform_admin):
     reactivated = client.post(f"/api/v1/platform/admins/{user_id}/reactivate", headers=platform_admin["headers"])
     assert reactivated.status_code == 200, reactivated.text
     assert reactivated.json()["is_active"] is True
-    assert _platform_login(client, email)["status"] == "ok"
+    # The directory-created admin was provisioned with an admin-chosen
+    # password, so the first sign-in completes the Phase 6 forced
+    # password change.
+    assert _platform_login_after_provisioning(client, email)["status"] == "ok"
 
     # Self-suspend is refused.
     me = client.get(PLATFORM_ME, headers=platform_admin["headers"]).json()
@@ -345,7 +371,10 @@ def test_platform_roles(client, platform_admin):
     catalog = client.get("/api/v1/platform/permissions", headers=platform_admin["headers"])
     assert catalog.status_code == 200, catalog.text
     codes = [p["code"] for p in catalog.json()]
-    assert len(codes) == 17
+    # 19 = 17 Phase 1 codes + platform:ops:read / platform:ops:manage
+    # (Phase 5 operations monitoring).
+    assert len(codes) == 19
+    assert "platform:ops:read" in codes and "platform:ops:manage" in codes
     assert all(c.startswith("platform:") for c in codes)
     assert "platform:roles:manage" in codes
 
@@ -418,7 +447,7 @@ def test_platform_administrator_cannot_create_roles_manage_role(client, platform
         admin_user["id"],
         _platform_role_id(client, platform_admin["headers"], "Platform Administrator"),
     )
-    admin_headers = _headers(_platform_login(client, admin_user["email"])["access_token"])
+    admin_headers = _headers(_platform_login_after_provisioning(client, admin_user["email"])["access_token"])
 
     attempt = client.post(
         "/api/v1/platform/roles",
@@ -458,7 +487,7 @@ def test_only_super_admin_can_assign_super_admin_role(client, platform_admin):
         admin_user["id"],
         _platform_role_id(client, platform_admin["headers"], "Platform Administrator"),
     )
-    admin_headers = _headers(_platform_login(client, admin_user["email"])["access_token"])
+    admin_headers = _headers(_platform_login_after_provisioning(client, admin_user["email"])["access_token"])
     super_admin_id = _platform_role_id(client, platform_admin["headers"], "Platform Super Admin")
 
     # A Platform Administrator attempting the assignment gets 403.
@@ -515,7 +544,7 @@ def test_revoke_last_super_admin_role_refused(client, platform_admin):
     assert manager_role.status_code == 201, manager_role.text
     user_b = _create_platform_user(client, platform_admin["headers"])
     _assign_platform_role(client, platform_admin["headers"], user_b["id"], manager_role.json()["id"])
-    manager_headers = _headers(_platform_login(client, user_b["email"])["access_token"])
+    manager_headers = _headers(_platform_login_after_provisioning(client, user_b["email"])["access_token"])
 
     try:
         # Revoking the fixture's role succeeds while user A still holds it.
@@ -548,7 +577,7 @@ def test_mfa_step_up(client, platform_admin, org_ids):
         user["id"],
         _platform_role_id(client, platform_admin["headers"], "Platform Support"),
     )
-    login = _platform_login(client, user["email"])
+    login = _platform_login_after_provisioning(client, user["email"])
     user_headers = _headers(login["access_token"])
 
     # Enroll TOTP via the API.
@@ -569,7 +598,8 @@ def test_mfa_step_up(client, platform_admin, org_ids):
     assert verified.json()["mfa_enabled"] is True
 
     # Password-only login now returns mfa_required, with no access token.
-    pending = client.post(PLATFORM_LOGIN, json={"email": user["email"], "password": DEV_PASSWORD})
+    # (The password is the changed one from the provisioning flow above.)
+    pending = client.post(PLATFORM_LOGIN, json={"email": user["email"], "password": CHANGED_PASSWORD})
     assert pending.status_code == 200, pending.text
     assert pending.json()["status"] == "mfa_required"
     assert pending.json()["access_token"] is None
@@ -618,7 +648,7 @@ def test_support_grants_and_audit(client, platform_admin, org_ids):
         support_user["id"],
         _platform_role_id(client, platform_admin["headers"], "Platform Support"),
     )
-    support_headers = _headers(_platform_login(client, support_user["email"])["access_token"])
+    support_headers = _headers(_platform_login_after_provisioning(client, support_user["email"])["access_token"])
 
     admin_user = _create_platform_user(client, platform_admin["headers"])
     _assign_platform_role(
@@ -627,7 +657,7 @@ def test_support_grants_and_audit(client, platform_admin, org_ids):
         admin_user["id"],
         _platform_role_id(client, platform_admin["headers"], "Platform Administrator"),
     )
-    admin_headers = _headers(_platform_login(client, admin_user["email"])["access_token"])
+    admin_headers = _headers(_platform_login_after_provisioning(client, admin_user["email"])["access_token"])
 
     # Request a grant for Acme (pending).
     grant = client.post(
@@ -762,7 +792,7 @@ def test_platform_tenant_list_and_org_admin_cannot_list(client, platform_admin, 
 
 def test_platform_refresh_rotation_and_logout(client, platform_admin):
     user = _create_platform_user(client, platform_admin["headers"])
-    login = _platform_login(client, user["email"])
+    login = _platform_login_after_provisioning(client, user["email"])
     assert login["status"] == "ok"
 
     # Refresh returns a NEW token pair, preserving mfa=true. (The access
