@@ -1554,7 +1554,12 @@ def get_timeline(
     events = list(
         session.execute(
             select(TicketEvent)
-            .where(TicketEvent.ticket_id == ticket.id)
+            .where(
+                TicketEvent.ticket_id == ticket.id,
+                # Comments are projected once, from the visibility-filtered
+                # rows below. Their audit event is not a separate UI entry.
+                TicketEvent.event_type != timeline_service.EVENT_COMMENTED,
+            )
             .order_by(TicketEvent.created_at)
         ).scalars()
     )

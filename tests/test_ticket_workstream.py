@@ -335,6 +335,32 @@ def test_internal_notes_hidden_from_requester(client, acme_admin, org_ids):
     ).json()
     assert any(c["id"] == note.json()["id"] for c in staff_comments)
 
+    reply = client.post(
+        f"/api/v1/tickets/{ticket['id']}/comments",
+        json={"body": "visible reply in both views", "is_internal": False},
+        headers=req["headers"],
+    )
+    assert reply.status_code == 201, reply.text
+    path = f"/api/v1/tickets/{ticket['id']}/timeline"
+    requester = client.get(path, headers=req["headers"])
+    staff = client.get(path, headers=acme_admin["headers"])
+    assert requester.status_code == staff.status_code == 200
+
+    def comment_entries(result):
+        return [entry for entry in result.json()["entries"] if entry["event_type"] == "commented"]
+
+    requester_entries = comment_entries(requester)
+    staff_entries = comment_entries(staff)
+    assert {(e["id"], e["kind"], e["summary"]["is_internal"]) for e in requester_entries} == {
+        (reply.json()["id"], "comment", False),
+    }
+    assert {(e["id"], e["kind"], e["summary"]["is_internal"]) for e in staff_entries} == {
+        (reply.json()["id"], "comment", False),
+        (note.json()["id"], "comment", True),
+    }
+    assert len(requester_entries) == 1
+    assert len(staff_entries) == 2
+
 
 # --- Central queue (spec 2) ---------------------------------------------------
 
