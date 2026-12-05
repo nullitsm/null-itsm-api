@@ -18,6 +18,7 @@ import uuid
 from datetime import datetime, timezone
 
 from celery import Celery
+from celery.schedules import crontab
 from sqlalchemy import select
 
 from app.config import get_settings
@@ -82,6 +83,16 @@ celery_app.conf.update(
             "task": "null.tasks.sweep_scheduled_reports",
             "schedule": 300.0,
         },
+        # Phase 5: ops alert evaluation (every 5 min) + monthly usage
+        # snapshots (00:05 on the 1st of each month).
+        "evaluate-ops-alerts-5min": {
+            "task": "null.tasks.evaluate_ops_alerts",
+            "schedule": 300.0,
+        },
+        "snapshot-usage-monthly": {
+            "task": "null.tasks.snapshot_usage_monthly",
+            "schedule": crontab(day_of_month=1, hour=0, minute=5),
+        },
     },
 )
 
@@ -94,6 +105,7 @@ from app.services import reporting_service as _reporting_service  # noqa: F401,E
 from app.tasks import email_tasks as _email_tasks  # noqa: F401,E402
 from app.tasks import identity_tasks as _identity_tasks  # noqa: F401,E402
 from app.tasks import network_tasks as _network_tasks  # noqa: F401,E402
+from app.tasks import ops_tasks as _ops_tasks  # noqa: F401,E402
 from app.tasks import recurring_tasks as _recurring_tasks  # noqa: F401,E402
 from app.tasks import reporting_tasks as _reporting_tasks  # noqa: F401,E402
 from app.tasks import sla_tasks as _sla_tasks  # noqa: F401,E402

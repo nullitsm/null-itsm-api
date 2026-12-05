@@ -91,7 +91,13 @@ def poll_mailbox(session: Session, mailbox: EmailMailbox) -> dict:
 
 
 def poll_org_mailboxes(org_id: uuid.UUID) -> dict:
-    """Poll every active mailbox of one organization."""
+    """Poll every active mailbox of one organization.
+
+    Gmail mailboxes poll via the Gmail API; IMAP mailboxes via the
+    IMAP poller. One bad mailbox never blocks the rest of the sweep.
+    """
+    from app.services import gmail_service
+
     polled = ingested = 0
     errors: list[str] = []
     with tenant_session(org_id) as session:
@@ -102,7 +108,10 @@ def poll_org_mailboxes(org_id: uuid.UUID) -> dict:
         )
         for mailbox in mailboxes:
             polled += 1
-            result = poll_mailbox(session, mailbox)
+            if mailbox.protocol == "gmail":
+                result = gmail_service.poll_gmail_mailbox(session, mailbox)
+            else:
+                result = poll_mailbox(session, mailbox)
             ingested += result["ingested"]
             errors.extend(result["errors"])
     return {"polled": polled, "ingested": ingested, "errors": errors}
