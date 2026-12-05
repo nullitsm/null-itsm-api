@@ -33,6 +33,35 @@ PERMISSIONS: list[tuple[str, str, str]] = [
     ("tickets:resolve", "tickets", "Resolve and reopen tickets"),
     ("tickets:comment", "tickets", "Add internal notes and public replies"),
     ("tickets:delete", "tickets", "Delete tickets"),
+    # Ticket workstream (migration 0024) — dotted codes are the
+    # canonical names Miah's specs use; the colon codes above are
+    # legacy aliases for the same capabilities. Enforcement accepts
+    # either form (see require_any_permission call sites and
+    # docs/DECISIONS.md); templates grant both.
+    # Visibility tiers (spec 1): a caller sees tickets only inside
+    # their tier — assigned/submitted by them, their team's, or the
+    # whole organization. Bare legacy tickets:read without a tier is
+    # treated as the organization tier (pre-tier custom roles).
+    ("tickets.view_assigned", "tickets", "View tickets assigned to or submitted by the caller"),
+    ("tickets.view_team", "tickets", "View tickets assigned to members of the caller's team"),
+    ("tickets.view_organization", "tickets", "View all tickets in the organization"),
+    ("tickets.create", "tickets", "Create tickets"),
+    ("tickets.update_assigned", "tickets", "Update tickets assigned to the caller"),
+    ("tickets.assign", "tickets", "Assign and reassign tickets"),
+    ("tickets.escalate", "tickets", "Escalate a ticket's priority"),
+    ("tickets.resolve", "tickets", "Resolve and reopen tickets"),
+    ("tickets.delete", "tickets", "Delete tickets"),
+    # Central queue (spec 2)
+    ("tickets.queue.view", "tickets", "View the central unassigned ticket queue"),
+    ("tickets.queue.manage", "tickets", "Manage the central ticket queue"),
+    ("tickets.assign_group", "tickets", "Assign a ticket to an assignment group"),
+    ("tickets.reassign", "tickets", "Reassign a ticket to another group or technician"),
+    # Assignment groups (spec 6)
+    ("assignment_groups.view", "tickets", "View assignment groups"),
+    ("assignment_groups.create", "tickets", "Create assignment groups"),
+    ("assignment_groups.update", "tickets", "Edit assignment groups"),
+    ("assignment_groups.manage_members", "tickets", "Add and remove assignment group members"),
+    ("assignment_groups.manage_escalations", "tickets", "Configure assignment group escalation rules"),
     # Requests
     ("requests:read", "requests", "View service requests"),
     ("requests:create", "requests", "Create service requests"),
@@ -52,14 +81,28 @@ PERMISSIONS: list[tuple[str, str, str]] = [
     ("endpoints:remote_control", "endpoints", "Start remote control sessions"),
     ("endpoints:modify", "endpoints", "Modify endpoints (rename, services, registry)"),
     ("endpoints:manage", "endpoints", "Manage endpoint inventory"),
+    # Endpoints — granular dotted codes (spec 1).
+    ("endpoints.view", "endpoints", "View endpoints"),
+    ("endpoints.manage", "endpoints", "Manage endpoint inventory"),
+    ("endpoints.execute_commands", "endpoints", "Execute commands on endpoints"),
     # Patching
     ("patching:read", "patching", "View patch jobs and status"),
     ("patching:deploy", "patching", "Deploy patches"),
     ("patching:approve", "patching", "Approve patch deployments"),
+    # Patching — granular dotted codes (spec 1).
+    ("patching.view", "patching", "View patch jobs and status"),
+    ("patching.deploy", "patching", "Deploy patches"),
     # Vulnerabilities
     ("vulnerabilities:read", "vulnerabilities", "View vulnerabilities"),
     ("vulnerabilities:remediate", "vulnerabilities", "Create remediation work"),
     ("vulnerabilities:manage", "vulnerabilities", "Manage vulnerability data"),
+    # Vulnerabilities — granular dotted codes (spec 1). Viewing a
+    # vulnerability never grants scan or remediation permission.
+    ("vulnerabilities.view", "vulnerabilities", "View vulnerabilities"),
+    ("vulnerabilities.view_details", "vulnerabilities", "View vulnerability details and evidence"),
+    ("vulnerabilities.create_remediation_ticket", "vulnerabilities", "Create a remediation ticket from a finding"),
+    ("vulnerabilities.run_scan", "vulnerabilities", "Run a vulnerability scan"),
+    ("vulnerabilities.manage", "vulnerabilities", "Manage vulnerability data"),
     # Changes
     ("changes:read", "changes", "View changes"),
     ("changes:create", "changes", "Create changes"),
@@ -92,6 +135,10 @@ PERMISSIONS: list[tuple[str, str, str]] = [
     ("subscriptions:read", "subscriptions", "View subscription plans and status"),
     ("subscriptions:manage", "subscriptions", "Manage subscriptions and entitlements"),
     ("usage:read", "subscriptions", "View usage metering"),
+    # NULL Intelligence (Phase 5) — AI-assisted ops; human approval is
+    # required before any consequential action is applied.
+    ("ai:read", "ai", "View AI suggestions"),
+    ("ai:manage", "ai", "Review and apply AI suggestions"),
     # NOTE: there is deliberately NO platform:* code in this catalog.
     # Platform administration uses the separate PLATFORM_PERMISSIONS
     # namespace below. An organization role can never hold a platform
@@ -106,6 +153,8 @@ PERMISSIONS: list[tuple[str, str, str]] = [
     # Assets & licensing (Tier 1, Phase 3)
     ("assets:read", "assets", "View assets and lifecycle records"),
     ("assets:manage", "assets", "Manage assets, assignments, and lifecycle"),
+    # Assets — granular dotted code (spec 1).
+    ("assets.view", "assets", "View assets and lifecycle records"),
     ("licenses:read", "licenses", "View software licenses"),
     ("licenses:manage", "licenses", "Manage licenses and compliance"),
     ("vendors:read", "vendors", "View vendors and purchase orders"),
@@ -165,7 +214,6 @@ PERMISSIONS: list[tuple[str, str, str]] = [
     ("forms:manage", "forms", "Create and manage custom forms and fields"),
     ("dashboards:read", "dashboards", "View custom dashboards"),
     ("dashboards:manage", "dashboards", "Create and manage custom dashboards"),
-    ("reports:manage", "reports", "Create and manage reports"),
     ("reports:export", "reports", "Run and schedule report exports"),
     ("webhooks:read", "webhooks", "View webhooks and deliveries"),
     ("webhooks:manage", "webhooks", "Create and manage webhooks"),
@@ -189,6 +237,23 @@ ROLE_TEMPLATES: dict[str, dict] = {
         "access_level": "Privileged",
         "permissions": [
             "tickets:read",
+            "tickets.view_assigned",
+            "tickets.view_team",
+            "tickets.create",
+            "tickets.update_assigned",
+            "tickets.escalate",
+            "tickets.assign",
+            "tickets.assign_group",
+            "tickets.reassign",
+            "tickets.queue.view",
+            "tickets:assign",
+            "tickets:resolve",
+            "tickets:comment",
+            "assignment_groups.view",
+            "assignment_groups.create",
+            "assignment_groups.update",
+            "assignment_groups.manage_members",
+            "assignment_groups.manage_escalations",
             "users:read",
             "endpoints:read",
             "endpoints:scan",
@@ -196,16 +261,27 @@ ROLE_TEMPLATES: dict[str, dict] = {
             "endpoints:remote_control",
             "endpoints:modify",
             "endpoints:manage",
+            "endpoints.view",
+            "endpoints.manage",
+            "endpoints.execute_commands",
             "patching:read",
             "patching:deploy",
             "patching:approve",
+            "patching.view",
+            "patching.deploy",
             "vulnerabilities:read",
             "vulnerabilities:remediate",
             "vulnerabilities:manage",
+            "vulnerabilities.view",
+            "vulnerabilities.view_details",
+            "vulnerabilities.create_remediation_ticket",
+            "vulnerabilities.run_scan",
+            "vulnerabilities.manage",
             "cmdb:read",
             "cmdb:manage",
             "assets:read",
             "assets:manage",
+            "assets.view",
             "licenses:read",
             "licenses:manage",
             "vendors:read",
@@ -214,6 +290,8 @@ ROLE_TEMPLATES: dict[str, dict] = {
             "sla:read",
             "notifications:read",
             "reports:read",
+            "ai:read",
+            "ai:manage",
         ],
     },
     "Service Desk Technician": {
@@ -221,12 +299,26 @@ ROLE_TEMPLATES: dict[str, dict] = {
         "access_level": "Least Privilege",
         "permissions": [
             "tickets:read",
-            "users:read",
+            "tickets.view_assigned",
+            "tickets.view_team",
             "tickets:create",
+            "tickets.create",
             "tickets:update",
+            "tickets.update_assigned",
             "tickets:assign",
+            "tickets.assign",
+            "tickets.assign_group",
+            "tickets.reassign",
+            "tickets.escalate",
             "tickets:resolve",
+            "tickets.resolve",
             "tickets:comment",
+            "tickets.queue.view",
+            "assignment_groups.view",
+            "vulnerabilities.view",
+            "vulnerabilities.view_details",
+            "vulnerabilities.create_remediation_ticket",
+            "users:read",
             "requests:read",
             "requests:create",
             "requests:approve",
@@ -242,6 +334,7 @@ ROLE_TEMPLATES: dict[str, dict] = {
             "surveys:read",
             "templates:manage",
             "reports:read",
+            "ai:read",
         ],
     },
     "Endpoint Administrator": {
@@ -249,17 +342,26 @@ ROLE_TEMPLATES: dict[str, dict] = {
         "access_level": "Privileged",
         "permissions": [
             "users:read",
+            "tickets.view_assigned",
+            "tickets.view_team",
+            "assignment_groups.view",
             "endpoints:read",
             "endpoints:scan",
             "endpoints:deploy",
             "endpoints:remote_control",
             "endpoints:modify",
             "endpoints:manage",
+            "endpoints.view",
+            "endpoints.manage",
+            "endpoints.execute_commands",
             "patching:read",
             "patching:deploy",
             "patching:approve",
+            "patching.view",
+            "patching.deploy",
             "assets:read",
             "assets:manage",
+            "assets.view",
             "licenses:read",
             "licenses:manage",
             "vendors:read",
@@ -274,17 +376,28 @@ ROLE_TEMPLATES: dict[str, dict] = {
         "access_level": "Privileged",
         "permissions": [
             "users:read",
+            "tickets.view_assigned",
+            "assignment_groups.view",
             "vulnerabilities:read",
             "vulnerabilities:remediate",
             "vulnerabilities:manage",
+            "vulnerabilities.view",
+            "vulnerabilities.view_details",
+            "vulnerabilities.create_remediation_ticket",
+            "vulnerabilities.run_scan",
+            "vulnerabilities.manage",
             "threatintel:read",
             "compliance:read",
             "endpoints:read",
+            "endpoints.view",
             "assets:read",
+            "assets.view",
             "licenses:read",
             "tickets:read",
             "audit:read",
             "reports:read",
+            "ai:read",
+            "ai:manage",
         ],
     },
     "Change Manager": {
@@ -292,6 +405,9 @@ ROLE_TEMPLATES: dict[str, dict] = {
         "access_level": "Privileged",
         "permissions": [
             "users:read",
+            "tickets.view_assigned",
+            "tickets.view_team",
+            "assignment_groups.view",
             "changes:read",
             "changes:create",
             "changes:approve",
@@ -310,14 +426,25 @@ ROLE_TEMPLATES: dict[str, dict] = {
     "Auditor": {
         "description": "Read-only access for reporting and compliance.",
         "access_level": "Read-Only",
-        "permissions": [code for code in READ_PERMISSIONS],
+        "permissions": [code for code in READ_PERMISSIONS]
+        + [
+            "tickets.view_organization",
+            "vulnerabilities.view",
+            "vulnerabilities.view_details",
+            "endpoints.view",
+            "patching.view",
+            "assets.view",
+            "assignment_groups.view",
+        ],
     },
     "Employee / Requester": {
         "description": "Submit and track own tickets and requests; browse catalog and knowledge.",
         "access_level": "Least Privilege",
         "permissions": [
             "tickets:read",
+            "tickets.view_assigned",
             "tickets:create",
+            "tickets.create",
             "tickets:comment",
             "requests:read",
             "requests:create",
@@ -375,6 +502,8 @@ PLATFORM_PERMISSIONS: list[tuple[str, str, str]] = [
     ("platform:subscriptions:manage", "platform", "Manage subscriptions and entitlements"),
     ("platform:settings:manage", "platform", "Manage platform settings"),
     ("platform:health:read", "platform", "View platform health and tenant health"),
+    ("platform:ops:read", "platform", "View operations monitoring and alerts"),
+    ("platform:ops:manage", "platform", "Manage operations alert rules"),
 ]
 
 PLATFORM_READ_PERMISSIONS = {code for code, _, _ in PLATFORM_PERMISSIONS if code.endswith(":read")}
@@ -400,6 +529,7 @@ PLATFORM_ROLE_TEMPLATES: dict[str, dict] = {
             "platform:support:manage",
             "platform:audit:read",
             "platform:health:read",
+            "platform:ops:read",
         ],
     },
     "Security Administrator": {
@@ -411,6 +541,8 @@ PLATFORM_ROLE_TEMPLATES: dict[str, dict] = {
             "platform:audit:read",
             "platform:tenants:read",
             "platform:health:read",
+            "platform:ops:read",
+            "platform:ops:manage",
         ],
     },
     "Billing Administrator": {

@@ -9,8 +9,15 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import Field, field_validator
+from cryptography.fernet import Fernet
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Placeholder values that must never reach production. They exist only so
+# local development boots without a real secret; the production validator
+# below refuses to boot with any of them.
+_JWT_PLACEHOLDER = "CHANGE_ME_GENERATE_A_RANDOM_SECRET"
+_DB_PLACEHOLDER = "CHANGE_ME"
 
 
 class Settings(BaseSettings):
@@ -18,11 +25,14 @@ class Settings(BaseSettings):
 
     env: str = "development"
     debug: bool = False
-    api_host: str = "0.0.0.0"
+    # B104 triaged: 0.0.0.0 is the deliberate local-dev default
+    # (Codespace port forwarding needs it); production runs behind the
+    # ALB and the bind address is configurable via NULL_API_HOST.
+    api_host: str = "0.0.0.0"  # nosec B104
     api_port: int = 8000
 
     # --- JWT / tokens ---
-    jwt_secret: str = Field(default="CHANGE_ME_GENERATE_A_RANDOM_SECRET")
+    jwt_secret: str = Field(default=_JWT_PLACEHOLDER)
     jwt_algorithm: str = "HS256"
     access_token_minutes: int = 15
     refresh_token_days: int = 7
@@ -74,6 +84,24 @@ class Settings(BaseSettings):
     # loudly at send time.
     email_provider: str = "none"
     resend_api_key: str = ""
+    # --- Mailbox roles (ticket workstream, spec 5) -------------------------
+    # The three mailbox roles, configured by env var so the later move
+    # to support@ / notifications@ / tickets@nullitsm.com is config-only.
+    # Each role has an address and a provider ("gmail" = Gmail API with
+    # OAuth, "resend" = the global provider, "none" = dev outbox).
+    # The Gmail addresses below are the real accounts Miah created
+    # (Nov 26, 2026); the third is unconfirmed at Google verification.
+    mailbox_support_address: str = "nullitsmsupport@gmail.com"
+    mailbox_support_provider: str = "gmail"
+    mailbox_notifications_address: str = "notificationsnull@gmail.com"
+    mailbox_notifications_provider: str = "gmail"
+    mailbox_tickets_address: str = "nulltickets@gmail.com"
+    mailbox_tickets_provider: str = "gmail"
+    # Gmail OAuth client (Google Cloud console). The secret is server-side
+    # only and is never logged. No app passwords are used anywhere.
+    gmail_client_id: str = ""
+    gmail_client_secret: str = ""
+    gmail_redirect_uri: str = ""
     # Delivery retries (Celery): max attempts per message, backoff
     # 60s, 120s, ... (60 * 2**(attempts-1)).
     email_retry_max_attempts: int = 3
@@ -83,15 +111,24 @@ class Settings(BaseSettings):
     # is unavailable: endpoints that store encrypted secrets fail closed.
     field_encryption_key: str = ""
 
+    # --- CORS ---
+    # Comma-separated list of explicit origins, e.g.
+    # "https://nullitsm.github.io,https://app.nullitsm.example".
+    # Production REQUIRES at least one explicit origin (fail closed);
+    # development adds the local frontend origins automatically.
+    cors_origins: str = ""
+
     # --- Rate limiting ---
     rate_limit_auth: str = "10/minute"
-
-    @field_validator("jwt_secret")
-    @classmethod
-    def _jwt_secret_must_be_set(cls, v: str) -> str:
-        # Fail closed: the placeholder is never acceptable outside local dev.
-        # Local dev runs with env=development; anything else must provide one.
-        return v
+    # Per-account failed-login throttling (progressive delays, Redis).
+    # Disabled in the test suite via conftest; the throttle tests enable
+    # it explicitly. See app/services/login_throttle.py.
+    login_throttle_enabled: bool = True
+    # Refresh-token reuse: a rotated token presented again within this
+    # many seconds is treated as a concurrent client retry (plain 401);
+    # older than this it is treated as theft and the whole session
+    # family is revoked. See app/services/auth_service.refresh.
+    refresh_reuse_grace_seconds: int = 10
 
     @field_validator("email_provider")
     @classmethod
@@ -100,6 +137,45 @@ class Settings(BaseSettings):
             raise ValueError("email_provider must be 'none' or 'resend'")
         return v
 
+    @model_validator(mode="after")
+    def _validate_production(self) -> "Settings":
+        """Fail closed in production: refuse to boot with placeholder or
+        missing secrets. Development/test keep the convenience defaults
+        (a local dev server must never hold real data), but production
+        must be configured explicitly — a misconfigured production boot
+        is worse than a refused one.
+        """
+        if self.env != "production":
+            return self
+        problems: list[str] = []
+        if not self.jwt_secret or self.jwt_secret == _JWT_PLACEHOLDER or len(self.jwt_secret) < 32:
+            problems.append(
+                "NULL_JWT_SECRET must be a generated secret of at least 32 characters "
+                "(placeholder or short value refused)"
+            )
+        for name, url in (
+            ("NULL_DATABASE_URL", self.database_url),
+            ("NULL_DATABASE_OWNER_URL", self.database_owner_url),
+        ):
+            if _DB_PLACEHOLDER in url:
+                problems.append(f"{name} still contains the {_DB_PLACEHOLDER} placeholder password")
+        if not self.field_encryption_key:
+            problems.append("NULL_FIELD_ENCRYPTION_KEY must be set (a Fernet key)")
+        else:
+            try:
+                Fernet(self.field_encryption_key.encode("utf-8"))
+            except Exception:
+                problems.append("NULL_FIELD_ENCRYPTION_KEY is not a valid Fernet key")
+        if not self.cors_origin_list:
+            problems.append("NULL_CORS_ORIGINS must list at least one explicit origin in production")
+        if self.debug:
+            problems.append("NULL_DEBUG must be false in production")
+        if problems:
+            raise ValueError(
+                "Refusing to boot with unsafe production configuration:\n- " + "\n- ".join(problems)
+            )
+        return self
+
     @property
     def oidc_enabled(self) -> bool:
         return bool(self.oidc_issuer)
@@ -107,6 +183,25 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.env == "production"
+
+    @property
+    def is_development(self) -> bool:
+        # Local boots use both spellings ("development" in scripts and
+        # "dev" in DEV_SETUP.md); both mean the same thing.
+        return self.env in ("development", "dev")
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        """Parsed NULL_CORS_ORIGINS: comma-separated, stripped, deduped,
+        order preserved."""
+        seen: set[str] = set()
+        origins: list[str] = []
+        for raw in self.cors_origins.split(","):
+            origin = raw.strip()
+            if origin and origin not in seen:
+                seen.add(origin)
+                origins.append(origin)
+        return origins
 
 
 @lru_cache

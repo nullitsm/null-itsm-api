@@ -207,6 +207,10 @@ def _api_key_principal(
         if requested_org != key_principal.organization_id:
             raise Forbidden("API key is bound to a different organization")
     org = session.get(Organization, key_principal.organization_id)
+    # Phase 5: a suspended organization cannot use the API at all —
+    # bearer and API-key callers alike.
+    if org is not None and not org.is_active:
+        raise Forbidden("This organization is suspended — contact NULL support")
     return Principal(
         user_id=None,
         email="",
@@ -292,6 +296,9 @@ def get_principal(
     # request. (SET LOCAL inside the already-open transaction.)
     set_rls_context(session, target_org, user_id)
     org = session.get(Organization, target_org)
+    # Phase 5: a suspended organization cannot use the API at all.
+    if org is not None and not org.is_active:
+        raise Forbidden("This organization is suspended — contact NULL support")
     permissions = _load_permissions(session, user_id, target_org)
 
     return Principal(
@@ -337,6 +344,16 @@ def require_any_permission(*permissions: str):
         return principal
 
     return _check
+
+
+def check_any_permission(principal: Principal, permissions: set[str]) -> None:
+    """Inline permission check (for endpoints that resolve the principal
+    themselves with ``get_principal``): raise Forbidden unless the
+    caller holds at least one of ``permissions``. This is the plain
+    function form of ``require_any_permission`` — do NOT call the
+    factory inline (it returns a dependency, it does not check)."""
+    if not any(principal.has(p) for p in permissions):
+        raise Forbidden(f"Missing any of: {', '.join(sorted(permissions))}")
 
 
 def check_grant_scope(principal: Principal, permission_codes: list[str]) -> None:

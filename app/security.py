@@ -82,7 +82,8 @@ class TokenClaims:
     email: str
     exp: int
     iat: int
-    type: str = "access"  # access | mfa | reset | platform_access | platform_mfa
+    type: str = "access"  # access | mfa | reset | platform_access |
+    # platform_mfa | password_change | platform_password_change
     mfa: bool = False  # platform tokens only: whether MFA was completed
 
 
@@ -104,6 +105,38 @@ def issue_access_token(user_id, org_id, email: str) -> str:
         "org": str(org_id) if org_id is not None else None,
         "email": email,
         "type": "access",
+        "iat": now,
+        "exp": now + settings.access_token_minutes * 60,
+    }
+    return jwt.encode(claims, _local_secret(), algorithm=settings.jwt_algorithm)
+
+
+def issue_password_change_token(user_id, email: str) -> str:
+    """Short-lived token authorising exactly one action: setting a new
+    password for an account flagged must_change_password. It is NOT a
+    session — it cannot call any other endpoint."""
+    settings = get_settings()
+    now = int(time.time())
+    claims = {
+        "sub": str(user_id),
+        "org": None,
+        "email": email,
+        "type": "password_change",
+        "iat": now,
+        "exp": now + settings.access_token_minutes * 60,
+    }
+    return jwt.encode(claims, _local_secret(), algorithm=settings.jwt_algorithm)
+
+
+def issue_platform_password_change_token(platform_user_id, email: str) -> str:
+    """Platform-domain equivalent of issue_password_change_token."""
+    settings = get_settings()
+    now = int(time.time())
+    claims = {
+        "sub": str(platform_user_id),
+        "org": None,
+        "email": email,
+        "type": "platform_password_change",
         "iat": now,
         "exp": now + settings.access_token_minutes * 60,
     }

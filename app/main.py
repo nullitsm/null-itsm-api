@@ -19,13 +19,17 @@ from slowapi.errors import RateLimitExceeded
 from app.config import get_settings
 from app.rate_limit import limiter
 from app.routers import agents as agents_router
+from app.routers import ai as ai_router
 from app.routers import apikeys as apikeys_router
 from app.routers import assets as assets_router
+from app.routers import assignment_groups as assignment_groups_router
 from app.routers import audit as audit_router
 from app.routers import auth as auth_router
+from app.routers import billing as billing_router
 from app.routers import catalog as catalog_router
 from app.routers import changes as changes_router
 from app.routers import cmdb as cmdb_router
+from app.routers import dashboards as dashboards_router
 from app.routers import email as email_router
 from app.routers import endpoints as endpoints_router
 from app.routers import exports as exports_router
@@ -39,6 +43,7 @@ from app.routers import knowledge as knowledge_router
 from app.routers import linking as linking_router
 from app.routers import network as network_router
 from app.routers import notifications as notifications_router
+from app.routers import ops as ops_router
 from app.routers import organizations as org_router
 from app.routers import patching as patching_router
 from app.routers import platform as platform_router
@@ -48,6 +53,7 @@ from app.routers import reporting as reporting_router
 from app.routers import requests as requests_router
 from app.routers import roles as roles_router
 from app.routers import sla as sla_router
+from app.routers import subscriptions as subscriptions_router
 from app.routers import tickets as tickets_router
 from app.routers import users as users_router
 from app.routers import vulnerabilities as vulnerabilities_router
@@ -77,11 +83,24 @@ app = FastAPI(
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
-# CORS: development origins only by default. Production sets
-# NULL_CORS_ORIGINS explicitly (the GitHub Pages frontend origin).
-_cors_origins = (
-    ["http://localhost:5173", "http://localhost:8000", "http://127.0.0.1:8000"] if settings.env == "development" else []
-)
+# CORS: production requires explicit NULL_CORS_ORIGINS (the Settings
+# validator refuses to boot without them). Development adds the local
+# frontend origins (including :8124, the local static server) on top of
+# any explicit list. Anything else (test, etc.) allows explicit origins
+# only — usually none.
+_DEV_ORIGINS = [
+    "http://localhost:5173",
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+    "http://localhost:8124",
+    "http://127.0.0.1:8124",
+]
+if settings.is_production:
+    _cors_origins = settings.cors_origin_list
+elif settings.is_development:
+    _cors_origins = list(dict.fromkeys(_DEV_ORIGINS + settings.cors_origin_list))
+else:
+    _cors_origins = settings.cors_origin_list
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
@@ -89,6 +108,34 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
     allow_headers=["Authorization", "Content-Type", "X-Organization-Id", "X-Request-Id"],
 )
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    """Response hardening headers (Phase 5).
+
+    Strict-Transport-Security is production-only: the local dev server
+    runs plain HTTP and HSTS would be wrong there.
+    """
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if settings.is_production:
+        response.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains; preload"
+    return response
+
+
+if settings.is_production and not settings.oidc_enabled:
+    # Loud, not fatal: the HS256 dev issuer with a strong secret is not
+    # broken, but the production runbook requires Cognito (RS256/JWKS).
+    # A production boot without it must be a conscious decision, not a
+    # silent default.
+    logger.warning(
+        "production running without an OIDC issuer: HS256 dev issuer in use; "
+        "Cognito is required by the production runbook (docs/PRODUCTION_CHECKLIST.md)"
+    )
 
 
 @app.middleware("http")
@@ -133,6 +180,8 @@ app.include_router(users_router.router)
 app.include_router(roles_router.router)
 app.include_router(audit_router.router)
 app.include_router(tickets_router.router)
+app.include_router(assignment_groups_router.router)
+app.include_router(dashboards_router.router)
 app.include_router(platform_router.router)
 # Phase 2 routers (stubs until each workstream lands its endpoints).
 app.include_router(requests_router.router)
@@ -167,6 +216,11 @@ app.include_router(linking_router.links_router)
 app.include_router(linking_router.releases_router)
 app.include_router(linking_router.flags_router)
 app.include_router(linking_router.status_router)
+# Phase 5 — subscriptions, billing, ops monitoring, AI suggestions.
+app.include_router(subscriptions_router.router)
+app.include_router(billing_router.router)
+app.include_router(ops_router.router)
+app.include_router(ai_router.router)
 app.include_router(workflows_router.router)
 
 
