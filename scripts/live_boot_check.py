@@ -238,6 +238,108 @@ try:
         r = c.get(f"{BASE}/api/v1/network/certificates/expiring?days=90", headers=H)
         check("certificates expiring", r.status_code == 200, r.text[:200])
 
+        # --- Phase 5: subscriptions, usage, billing, AI ---
+        r = c.get(f"{BASE}/api/v1/subscriptions/plans", headers=H)
+        plans = {p["slug"]: p for p in r.json()} if r.status_code == 200 else {}
+        check("plans seeded", r.status_code == 200 and {"starter", "professional", "enterprise"} <= set(plans))
+        check("starter limits", plans.get("starter", {}).get("seats_limit") == 25)
+        r = c.get(f"{BASE}/api/v1/subscriptions/organizations/{org_id}/usage", headers=H)
+        usage = r.json() if r.status_code == 200 else {}
+        check(
+            "trial assigned at registration",
+            r.status_code == 200 and usage.get("plan") == "starter"
+            and usage.get("status") == "trialing",
+            r.text[:200],
+        )
+        check("usage counts live", usage.get("usage", {}).get("tickets", 0) >= 1, str(usage.get("usage")))
+        r = c.get(f"{BASE}/api/v1/organizations/{org_id}/billing", headers=H)
+        check(
+            "billing view unconfigured",
+            r.status_code == 200 and r.json().get("billing_configured") is False,
+            r.text[:200],
+        )
+        r = c.post(
+            f"{BASE}/api/v1/organizations/{org_id}/ai/suggestions",
+            json={"suggestion_type": "ticket.create", "title": "Live boot suggestion",
+                  "summary": "from the boot check",
+                  "payload": {"title": "Live boot suggestion ticket", "priority": "low"},
+                  "source": "human"},
+            headers=H,
+        )
+        suggestion = r.json() if r.status_code == 201 else {}
+        check("ai suggestion created", r.status_code == 201, r.text[:200])
+        if suggestion:
+            sid = suggestion["id"]
+            r = c.post(f"{BASE}/api/v1/organizations/{org_id}/ai/suggestions/{sid}/approve", headers=H)
+            check("ai suggestion approved", r.status_code == 200, r.text[:200])
+            r = c.post(f"{BASE}/api/v1/organizations/{org_id}/ai/suggestions/{sid}/apply", headers=H)
+            check(
+                "ai suggestion applied creates ticket",
+                r.status_code == 200 and r.json().get("number", "").startswith("INC-"),
+                r.text[:200],
+            )
+        r = c.post(f"{BASE}/api/v1/organizations/{org_id}/ai/generate", headers=H)
+        check("ai generate is 501", r.status_code == 501, r.text[:200])
+        r = c.post(
+            f"{BASE}/api/v1/subscriptions/organizations/{org_id}/usage/snapshot", headers=H
+        )
+        check("usage snapshot", r.status_code == 200, r.text[:200])
+
+        # --- Phase 5: platform tenant/ops/billing (needs a platform admin) ---
+        platform_email = f"liveboot-platform-{uuid.uuid4().hex[:8]}@example.com"
+        platform_password = f"LiveBoot-{secrets.token_hex(8)}-Platform1!"
+        boot_env = dict(env)
+        boot_env["NULL_PLATFORM_ADMIN_EMAIL"] = platform_email
+        boot_env["NULL_PLATFORM_ADMIN_PASSWORD"] = platform_password
+        boot = subprocess.run(
+            [sys.executable, "-m", "scripts.bootstrap_platform_admin"],
+            env=boot_env, capture_output=True, text=True, timeout=120,
+        )
+        check("platform admin bootstrapped", boot.returncode == 0, (boot.stderr or boot.stdout)[-200:])
+        PH = {}
+        if boot.returncode == 0:
+            r = c.post(
+                f"{BASE}/api/v1/platform/auth/login",
+                json={"email": platform_email, "password": platform_password},
+            )
+            check("platform login", r.status_code == 200 and r.json().get("status") == "ok", r.text[:200])
+            if r.status_code == 200:
+                PH = {"Authorization": f"Bearer {r.json()['access_token']}"}
+                r = c.get(f"{BASE}/api/v1/ops/metrics", headers=PH)
+                check(
+                    "ops metrics live",
+                    r.status_code == 200 and r.json().get("db_latency_ms") is not None,
+                    r.text[:200],
+                )
+                r = c.get(f"{BASE}/api/v1/platform/tenants/{org_id}/health", headers=PH)
+                check(
+                    "tenant health",
+                    r.status_code == 200 and r.json().get("users", {}).get("active", 0) >= 1,
+                    r.text[:200],
+                )
+                r = c.get(f"{BASE}/api/v1/platform/billing/providers", headers=PH)
+                check("billing providers", r.status_code == 200 and len(r.json()) == 2, r.text[:200])
+                r = c.post(
+                    f"{BASE}/api/v1/platform/billing/checkout",
+                    json={"organization_id": org_id, "plan_slug": "professional"},
+                    headers=PH,
+                )
+                check("billing checkout is 501", r.status_code == 501, r.text[:200])
+                r = c.post(f"{BASE}/api/v1/platform/tenants/{org_id}/suspend", headers=PH)
+                check(
+                    "tenant suspend",
+                    r.status_code == 200 and r.json().get("is_active") is False,
+                    r.text[:200],
+                )
+                r = c.get(f"{BASE}/api/v1/auth/me", headers=H)
+                check("suspended org api 403", r.status_code == 403, r.text[:200])
+                r = c.post(f"{BASE}/api/v1/platform/tenants/{org_id}/reactivate", headers=PH)
+                check(
+                    "tenant reactivate",
+                    r.status_code == 200 and r.json().get("is_active") is True,
+                    r.text[:200],
+                )
+
         # --- Beat entries resolve ---
         from app.tasks.celery_app import celery_app
 

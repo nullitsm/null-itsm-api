@@ -6,9 +6,4 @@ set -e
 echo "Applying database migrations..."
 alembic upgrade head
 
-if [ "$NULL_SEED_DEV_FIXTURES" = "true" ]; then
-  echo "Seeding development fixtures..."
-  python -m scripts.seed_dev || echo "Seeding skipped (fixtures may already exist)."
-fi
-
 exec "$@"
