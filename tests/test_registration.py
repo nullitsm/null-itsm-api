@@ -267,16 +267,23 @@ def test_invite_expired_token_rejected(client, app_db):
     assert resp.status_code == 400
 
 
-def test_invite_resend_invalidates_old_token(client):
+def test_invite_resend_invalidates_old_token(client, monkeypatch):
+    from app.config import get_settings
+
+    # A path-prefixed frontend deployment can configure a trailing slash.
+    monkeypatch.setattr(get_settings(), "app_url", "http://127.0.0.1:8124/preview/")
     reg = _register(client, "Resend Invite Org")
     email = _uniq("tech")
     invitation = _invite(client, reg, email)
+    accept_prefix = "http://127.0.0.1:8124/preview/invite/accept/?token="
+    assert invitation["accept_url"].startswith(accept_prefix)
     old_token = _token_from_url(invitation["accept_url"])
     resp = client.post(
         f"/api/v1/organizations/{reg['org_id']}/invitations/{invitation['id']}/resend",
         headers=reg["headers"],
     )
     assert resp.status_code == 200, resp.text
+    assert resp.json()["accept_url"].startswith(accept_prefix)
     new_token = _token_from_url(resp.json()["accept_url"])
     assert new_token != old_token
     # The old link is dead.

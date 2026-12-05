@@ -170,10 +170,14 @@ because intake runs without a user context).
   is proven), but acceptance needs a **fresh invitation send** from a
   boot whose database is kept until the accept step runs. Do not mark
   the email work complete until receipt + acceptance are confirmed.
-  The accept link points at `https://nullitsm.github.io/invite/accept`,
-  whose accept page does not exist yet — that is frontend-track work;
-  the backend accept endpoint (`POST /api/v1/auth/invitations/accept`)
-  is ready.
+  The static preview now serves `/invite/accept/`, but GitHub Pages does
+  not host the API and cannot accept live invitations. For synthetic local
+  testing, use `NULL_APP_URL=http://127.0.0.1:8124`, the local frontend
+  checkout, and an API on port 8000 on that same computer. Keep the
+  database alive from invitation creation through acceptance. External
+  invitees need a deployed backend-connected frontend and a matching
+  `NULL_APP_URL`; do not email them a loopback or static preview link.
+  The backend acceptance route is `POST /api/v1/auth/invitations/accept`.
 
 ## Tests
 
