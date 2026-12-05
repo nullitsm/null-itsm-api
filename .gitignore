@@ -30,3 +30,8 @@ infra/terraform/**/.terraform/
 infra/terraform/**/*.tfstate
 infra/terraform/**/*.tfstate.backup
 infra/terraform/**/*.tfplan
+# terraform.tfvars holds real secrets (copied from terraform.tfvars.example)
+# and must never be committed. The committed
+# infra/terraform/envs/staging/terraform.tfvars holds non-secret values only.
+infra/terraform/terraform.tfvars
+infra/terraform/**/*.auto.tfvars

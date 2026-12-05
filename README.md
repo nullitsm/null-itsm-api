@@ -50,6 +50,11 @@ python -m venv .venv && .venv/bin/pip install -e ".[dev]"
 
 # 5. Tests — ALWAYS the locked script (full-suite order-dependence is real)
 bash scripts/run_tests_locked.sh -q
+
+# 6. Phase 5 extras (scripts, not the test suite)
+.venv/bin/python scripts/check_openapi.py     # docs completeness
+bash scripts/test_backup_restore.sh null_itsm_test   # backup/restore round-trip
+.venv/bin/python scripts/perf_smoke.py        # p50/p95 smoke (boots its own server)
 ```
 
 No sample data: there are no dev fixtures or demo records anywhere in
@@ -69,6 +74,9 @@ test database via `tests/factories.py`.
 | `NULL_JWT_SECRET` | HS256 signing secret (dev issuer) | — (required; use a long random value) |
 | `NULL_FIELD_ENCRYPTION_KEY` | Fernet key for webhook secrets, integration credentials, engine passwords | — (required for webhook/integration-credential creation; fails closed without it — generate with `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`) |
 | `NULL_EMAIL_PROVIDER` | `none` (dev outbox) / `resend` (real sending) | `none` |
+| `NULL_MAILBOX_SUPPORT_ADDRESS` / `NULL_MAILBOX_NOTIFICATIONS_ADDRESS` / `NULL_MAILBOX_TICKETS_ADDRESS` | Gmail mailbox addresses per role (config-only move to nullitsm.com) | `nullitsmsupport@gmail.com` / `notificationsnull@gmail.com` / `nulltickets@gmail.com` |
+| `NULL_MAILBOX_SUPPORT_PROVIDER` / `NULL_MAILBOX_NOTIFICATIONS_PROVIDER` / `NULL_MAILBOX_TICKETS_PROVIDER` | Provider per mailbox role (`gmail` / `resend` / `none`) | `gmail` |
+| `NULL_GMAIL_CLIENT_ID` / `NULL_GMAIL_CLIENT_SECRET` / `NULL_GMAIL_REDIRECT_URI` | Google OAuth client for the Gmail provider (server-side only) | — (Gmail provider 503s without them) |
 | `NULL_RESEND_API_KEY` | Resend key (env-key path; on this VM the authd surrogate is used instead — see `docs/EMAIL.md`) | — |
 | `NULL_OIDC_ISSUER` | OIDC issuer URL (production: Cognito). When set, tokens are verified RS256 via JWKS | unset (dev JWT issuer) |
 | `NULL_CORS_ORIGINS` | Allowed origins (production: the GitHub Pages origin) | dev localhost origins |
@@ -98,10 +106,46 @@ land in Terraform state).
   (`frontend/null-api-client.js`) live here; pages are wired only when
   the parent says the live frontend rounds have settled.
 - **Payments** — billing integration architecture only (Phase 5); no real
-  payments until the provider + production credentials are approved.
+  payments until the provider + production credentials are approved
+  (see `docs/BILLING.md`).
 - **Endpoint agent** — its own repo (`nullitsm/null-endpoint-agent`,
   Phase 3); this repo defines only the agent API contract
   (`docs/API_CONTRACT.md` §9).
+
+## Phase 5 — commercial SaaS readiness (Nov 26, 2026)
+
+Migration 0020. Subscriptions + usage metering (plans, 14-day starter
+trial at registration, live usage, 403 `limit_exceeded` enforcement,
+monthly snapshots); billing architecture only (provider registry,
+checkout/invoice are honest 501s — see `docs/BILLING.md`); platform
+tenant health + usage + suspend/reactivate (sessions revoked);
+operations monitoring (live metrics, alert rules, 5-min beat
+evaluation); NULL Intelligence suggestions (human approval required,
+apply whitelisted to `ticket.create`); security headers + rate-limit
+review (2000/hour default, 10/min on invitation sends); backup/DR
+scripts + runbook (`docs/DR_RUNBOOK.md`, RTO 4h / RPO 1h targets);
+OpenAPI docs ratchet (55/554 descriptions at baseline — full
+docstring sweep deferred); CI workflow (`.github/workflows/ci.yml`).
+Full endpoint tables: `docs/API_CONTRACT.md` §10. Tests:
+`tests/test_phase5_*.py`.
+
+## Ticket workstream — backend (Nov 26, 2026)
+
+Migrations 0024–0025. Permission-derived dashboards
+(`GET /dashboards/me`, `GET /me/permissions`); ticket visibility
+tiers enforced server-side (queue viewers additionally see
+unassigned tickets); central unassigned queue with counts/filters/
+bulk-assign; assignment lifecycle with history + unified timeline;
+guided intake with backend priority matrix
+(`GET/PUT /organizations/{id}/priority-matrix`); 12 default
+assignment groups seeded at registration; dynamic
+eligible-technician list; @mentions on internal notes with a
+notification center; email classification rules engine (no AI);
+Gmail provider (API, OAuth, Fernet-encrypted tokens) with
+mailbox-role config via env vars — live Gmail verification deferred
+(needs the account holder's OAuth consent grants). Full endpoint
+tables: `docs/API_CONTRACT.md` §11. Tests:
+`tests/test_ticket_workstream.py` (17 tests).
 
 ## Honesty rules (absolute)
 
