@@ -1,0 +1,135 @@
+# CI for the NULL ITSM API (Phase 5 + Phase 6 security scanning).
+#
+# Runs the locked pytest suite (the ONLY supported way to run the
+# tests — the suite has real order-dependence), plus ruff, the OpenAPI
+# completeness check, and the backup/restore round-trip test.
+#
+# Phase 6 added a `security` job: dependency vulnerability scanning
+# (pip-audit), SAST (bandit), and secret scanning (gitleaks). All three
+# fail the build on any finding at the configured severity (see below).
+#
+# Service containers match what conftest expects:
+#   - PostgreSQL 16, superuser postgres / dev_postgres_password
+#   - Redis 7
+# The test database is created by conftest against 127.0.0.1:5432.
+#
+# NOTE: this workflow only tests the code. It provisions nothing in
+# AWS and spends nothing. Deployment stays in infra/ci-cd/ and is
+# gated on infrastructure approval.
+#
+# HONEST LIMITATION: this workflow has not yet run in GitHub Actions
+# (Phase 5 push is blocked by the GitHub App 403). The steps mirror
+# what runs locally (scripts/run_tests_locked.sh, pip-audit, bandit,
+# gitleaks) and must be watched on the first real run.
+
+name: API CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "alembic/**"
+      - "tests/**"
+      - "scripts/**"
+      - "requirements.txt"
+      - "pyproject.toml"
+      - ".gitleaks.toml"
+      - ".github/workflows/ci.yml"
+  pull_request:
+    paths:
+      - "app/**"
+      - "alembic/**"
+      - "tests/**"
+      - "scripts/**"
+      - "requirements.txt"
+      - "pyproject.toml"
+      - ".gitleaks.toml"
+      - ".github/workflows/ci.yml"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: dev_postgres_password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      NULL_ENV: test
+      # Database URLs are hardcoded in tests/conftest.py (superuser
+      # postgres / dev_postgres_password on 127.0.0.1:5432, test DB
+      # null_itsm_test) and set into the environment by conftest itself.
+      NULL_REDIS_URL: redis://127.0.0.1:6379/0
+      NULL_JWT_SECRET: ci-only-test-secret-that-is-long-enough-0123456789
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -e . --no-deps
+      - name: Lint (ruff)
+        run: ruff check app tests scripts
+      - name: OpenAPI completeness
+        run: python scripts/check_openapi.py
+      - name: Full test suite (locked)
+        run: bash scripts/run_tests_locked.sh -q
+      - name: Backup / restore round-trip
+        run: bash scripts/test_backup_restore.sh
+
+  security:
+    # Dependency vulnerabilities, SAST, and secret scanning. Runs in
+    # parallel with `test`; it needs no database or Redis.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # gitleaks scans the full history; a shallow clone would
+          # only see the latest commit.
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install scan tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install pip-audit==2.10.1 bandit==1.9.4
+      - name: Dependency vulnerabilities (pip-audit)
+        # Fails the build on ANY known vulnerability in the locked
+        # requirements set. A new CVE in a pinned dependency blocks
+        # the merge until the pin is bumped or the finding is
+        # explicitly triaged (see docs/DECISIONS.md, Phase 6).
+        run: pip-audit -r requirements.txt
+      - name: SAST (bandit)
+        # -ll reports Low and above but only fails on Medium+.
+        # Accepted Medium findings carry a `# nosec` comment with a
+        # written justification in the code (see docs/DECISIONS.md).
+        run: bandit -r app -ll
+      - name: Secret scanning (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          config-path: .gitleaks.toml
