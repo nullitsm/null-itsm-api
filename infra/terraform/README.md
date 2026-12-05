@@ -66,10 +66,11 @@ terraform apply
 
 ## Notes / assumptions
 
-- **No Dockerfile exists in this repo yet.** The ECS task definitions
-  reference an ECR image (`<repo>:latest` by default); the CI workflow
-  builds and pushes that image. Until a Dockerfile is added and an image
-  is pushed, the services cannot start.
+- **Dockerfile exists at the repo root** (python:3.12-slim; the
+  entrypoint runs `alembic upgrade head`, then the ECS command). The ECS
+  task definitions reference an ECR image (`<repo>:latest` by default);
+  the CI workflow builds and pushes that image. Until an image is
+  pushed, the services cannot start.
 - **Remote state is not configured.** Before first use, add an S3 backend
   with encryption + DynamoDB locking. The state file contains secret
   values (DB password, JWT secret, connection URL) — never store it
