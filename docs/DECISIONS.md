@@ -313,3 +313,336 @@ fan-out task) is the documented future improvement; it was not built
 because the delivery semantics (HMAC signing, retry, append-only
 delivery rows) are the same either way and the sync path is
 observable and testable today.
+
+## 2026-11-26 — Phase 5: limit denial is 403, never 402
+
+Clients treat 402 inconsistently (some payment flows intercept it), so
+a exceeded plan limit returns 403 with a machine-readable detail
+`{code: "limit_exceeded", dimension, limit, current, plan}`. The
+detail is the contract: the frontend shows the dimension and the plan
+it hit, not a generic error.
+
+## 2026-11-26 — Phase 5: no subscription row means no limits
+
+An org without a subscription row is unlimited. This keeps every
+pre-Phase-5 org and test fixture working without a data migration,
+and it makes the trial explicit: limits only exist once a plan is
+assigned (registration trial or a platform admin). The alternative —
+auto-assigning a plan to every existing org — would have silently
+imposed limits on orgs that never agreed to them.
+
+## 2026-11-26 — Phase 5: seats are reserved at invite time
+
+Seats = active memberships + pending invitations. Accepting an
+invitation is seat-neutral (pending −1, membership +1), so the cap is
+enforced once, at invite time. Counting only memberships would let an
+org invite past its cap and then fail acceptances — a worse experience
+than a clear denial at invite time.
+
+## 2026-11-26 — Phase 5: suspension revokes sessions, not just the flag
+
+Setting `is_active=false` alone would leave existing access tokens
+valid until expiry (15 minutes) and refresh tokens valid indefinitely.
+Suspending therefore revokes every live refresh session for the org in
+the same transaction, and the auth paths check the flag on every
+login/refresh/principal resolution. Users sign in again after
+reactivation; revoked refresh tokens stay revoked.
+
+## 2026-11-26 — Phase 5: billing is architecture only, and 501s say so
+
+Every money-moving endpoint is an honest 501 until a provider is
+approved and configured. The alternative — stubbing a fake checkout
+that "succeeds" — would be indistinguishable from a real charge in
+logs and tests. The provider registry holds no secrets by design:
+`ConfigureProviderRequest` accepts non-secret settings only.
+
+## 2026-11-26 — Phase 5: AI apply is whitelisted to ticket.create
+
+Only one action type can be applied from a suggestion. Everything
+else is a 501 with a message naming the type. The whitelist is the
+safety boundary: adding a type means adding its service-layer path,
+its permission check, and its audit — not flipping a flag.
+
+## 2026-11-26 — Phase 5: RTO 4h / RPO 1h are targets, not claims
+
+The DR runbook states RTO 4h / RPO 1h as targets for the reference
+deployment. They are not claims about the dev environment (no
+automated backup schedule runs here) and not claims about any
+production deployment that does not exist yet.
+
+## 2026-11-26 — Phase 5: OpenAPI description coverage is a ratchet, not a gate
+
+FastAPI auto-derives a summary for every operation, so the generated
+spec is never missing a summary. Descriptions come from docstrings,
+and 499 of 554 operations predate the docstring habit. The pytest
+test pins the current coverage (55 documented) so it can only
+improve; a full docstring sweep of the older routers is deferred
+work, not a Phase 5 blocker.
+
+## 2026-11-26 — Phase 5: tenant audit history is platform-visible (audited read, no grant)
+
+A platform admin reading a tenant's audit history is the same class
+of read as health aggregates: operationally necessary for platform
+administration, and the read itself is audit-logged
+(`PLATFORM_TENANT_AUDIT_READ`). It does not need a time-boxed support
+grant. The per-user PII list stays grant-gated
+(`platform:support:read`) — aggregates and audit metadata are not
+individual user records.
+
+## 2026-11-26 — Phase 5: directory search is a service-side substring match
+
+`GET /tenants?search=` filters on a case-insensitive substring of
+name/slug in the service, over `platform_list_organizations()`. The
+directory is a platform-admin tool, not a bulk export: the default
+limit is 100, the maximum is 500, and there is no unpaginated list.
+
+## 2026-11-26 — Phase 5: platform provisioning reuses the one provisioning path
+
+`POST /tenants` (platform-side) and `POST /auth/register` (public)
+both call `registration_service.register_organization`. Two entry
+points, one implementation — the org, admin, membership, roles,
+departments, trial, and onboarding are created identically either
+way, and a provisioning bug is fixed once. The platform-set admin
+password is never returned; the new admin should change it on first
+sign-in. No forced-change flow exists yet (honest gap, recorded in
+API_CONTRACT §10.3).
+
+## 2026-11-26 — Phase 6: forced password change closes the Phase 5 gap
+
+The gap above is closed. `users` and `platform_users` gained
+`must_change_password` (migration 0022; also returned by the
+SECURITY DEFINER pre-auth lookups). It is set only where the password
+was chosen by someone else: platform provisioning (`POST /tenants`)
+and the platform admin directory (`POST /platform/admins`). Public
+self-registration and invitation acceptance leave it clear — the user
+chose their own password. On login (after password verification, and
+after MFA when enabled) a flagged account gets
+`status=password_change_required` with a short-lived
+`password_change` token and NO session; `POST
+/api/v1/auth/password-change` (org) or `POST
+/api/v1/platform/auth/password-change` (platform) sets the new
+password, clears the flag, revokes all sessions, and audits
+`auth.password_changed` / `platform.auth.password_changed`. The token
+is single-use (a replay finds the flag clear and fails) and is not a
+session — it cannot call any other endpoint. A self-service password
+reset also clears the flag.
+
+## 2026-11-26 — Phase 5: a NULL composite return is one all-NULL row, not zero rows
+
+`SELECT * FROM f()` where `f` is declared `RETURNS <composite>` and
+returns NULL yields ONE row with every column NULL. Callers must test
+the id column, never `row is None` alone. This was a real bug found
+in testing: the platform plan-assign endpoint returned a 500 for an
+unknown plan instead of a 400. Fixed in `subscription_service`
+(assign + cancel) and `tenant_service.tenant_health`, with a
+regression test. The same rule applies to any future SECURITY DEFINER
+function returning a composite.
+
+## 2026-11-26 — Phase 5: static routes must precede parameter routes
+
+Starlette matches routes in registration order and does not fall
+through on a path-parameter validation failure, so
+`GET /tenants/usage` must be registered above `GET /tenants/{org_id}`
+or "usage" is parsed as a UUID and 422s. The rule for this codebase:
+any static segment under a parameterized prefix goes first, with a
+comment saying why.
+
+## 2026-11-26 — Phase 5: register_organization flushes before returning
+
+The session runs with `autoflush=False`. `register_organization` now
+flushes before returning, while still scoped to the new org, so the
+`org.registered` audit row (and trial/onboarding rows) are written
+under the correct RLS context. A platform caller restores the
+platform context immediately after; without the flush, the audit row
+would only be written at the caller's commit and would violate the
+`audit_logs` INSERT policy.
+
+## 2026-11-26 — Phase 6: failed-login handling is progressive delays, not lockout
+
+A lockout (N failures → account disabled) lets anyone deny a victim
+their account by spraying bad passwords at it — a denial-of-service
+an attacker can trigger at will, and the unlock path becomes a
+support burden. Progressive delays (2s, 4s, 8s, 16s, capped at 30s
+after 5 free failures in 15 minutes) make online guessing infeasible
+(a 6-digit-ish password space is not brute-forceable at one attempt
+per 30 seconds) without ever locking a legitimate user out. The delay
+is applied BEFORE the password check, and unknown emails are counted
+too, so the timing leaks nothing about account existence. The counter
+is only recorded while throttling is enabled: a disabled throttle
+must not accumulate a counter that would penalise the user the moment
+it is re-enabled (real bug found while fixing the full-suite failures
+— a `test_auth` failure leaked into a later throttle test's count).
+Redis down fails open; the 10/minute IP rate limit still applies.
+
+## 2026-11-26 — Phase 6: refresh-token reuse past the grace window is theft
+
+A ROTATED refresh token presented again is either a concurrent
+client retry (two tabs refreshing at once) or a stolen token being
+replayed. The 10-second grace window (`NULL_REFRESH_REUSE_GRACE_SECONDS`)
+separates the two: inside it, plain 401 and the family survives;
+past it, the whole session family is revoked and audited with
+`reason=refresh_token_reuse`. Logged-out and admin-revoked tokens
+never trigger the family kill — only a token that was rotated and
+then reused. The `revoked_reason` column (migration 0023) exists so
+the three cases are distinguishable in the data, not just in code.
+
+## 2026-11-26 — Phase 6: Starlette upgrade, not a pin, for the 12 CVEs
+
+pip-audit found 12 vulnerabilities, all in starlette 0.48.0, two in
+reachable paths (`request.form()` in the identity router;
+`request.url` reconstruction on every request). FastAPI 0.116.2
+capped starlette <0.49, so the fix required a FastAPI upgrade; the
+decision was to go to the latest in the supported range (FastAPI
+0.165.0 / Starlette 1.10.0) rather than the minimum fix (0.49.1),
+because the minimum would have left four other fixed CVEs in place
+and the next audit would have forced another upgrade. The 10 suite
+failures that appeared with the upgrade were traced by experiment
+(downgrading the venv and re-running) to the Commit 2 forced-change
+contract, not the upgrade — the upgrade itself is clean. Lesson
+recorded: when a dependency upgrade and a behaviour change land
+together, isolate which one broke the suite before assuming.
+
+## 2026-11-26 — Phase 6: audit hash-chaining deferred until the key can live outside the DB
+
+Hash-chaining audit rows only detects tampering if the attacker
+cannot recompute the chain — which needs an HMAC key the attacker
+does not have. Until Secrets Manager exists (AWS-gated), the key
+would live in the same environment as the database credentials, so
+the chain would catch accidents, not a determined database-level
+attacker, while adding a serialization point on every audit write
+(the chain head must be read-modify-written under a lock). The
+append-only RLS design already stops application-level tampering,
+which is the realistic threat before production. The production
+control is external: ship audit rows to an append-only SIEM store,
+and add HMAC hash-chaining with a Secrets-Manager-held key as a
+post-launch hardening item (see docs/PRODUCTION_CHECKLIST.md).
+
+## 2026-11-26 — Phase 6: SAML ACS stays session-less until JIT provisioning is decided
+
+Minting a session from a validated SAML assertion requires deciding
+what happens to an unknown NameID/email: create the user (JIT
+provisioning — with which role, which org, and what happens on the
+next assertion), or reject them. That is a product decision, not a
+security fix, and the wrong default (auto-create with a privileged
+role) would be a privilege-escalation path. The current behaviour —
+validate the assertion, return the subject, mint nothing — is the
+safe default and stays until the JIT policy is specified. The portal
+MFA gap was different: it was a missing challenge step on an existing
+login surface, with the pattern already established by the main
+login, so it was implemented rather than deferred.
+
+## 2026-11-26 — Phase 6: failed-login audit rows are discarded on the error path (known gap)
+
+`get_db` rolls back on exceptions, so an audit row added to the
+session and followed by a raised 401 is never flushed — the
+main-login failed-login and failed-MFA audit rows are lost. (The
+same mechanism once discarded a Commit 3 session revocation, which
+is why refresh reuse now raises a dedicated error and the router
+commits before returning 401.) The portal MFA failure audit avoids
+it by setting the RLS org context explicitly and committing before
+raising. Fixing the main-login path the same way is deferred: the
+audit write needs to commit independently of the login transaction,
+and that change touches every auth error path.
+
+## 2026-11-26 — Ticket workstream: dotted permission codes are new catalog entries, colon codes stay as aliases
+
+The specs use dotted codes (`tickets.view_assigned`,
+`assignment_groups.view`, …) while the existing catalog uses colon
+codes (`tickets:read`, …). The dotted codes were added as NEW
+catalog entries (142 total); the colon codes stay as legacy aliases
+and enforcement accepts either form via `require_any_permission` /
+`check_any_permission` where an equivalent exists. Role templates
+grant both forms. A pre-existing duplicate `reports:manage` catalog
+entry (Phase 4) was removed.
+
+## 2026-11-26 — Ticket workstream: queue viewers see unassigned tickets at any tier
+
+The visibility tiers alone would hide unassigned tickets from the
+technicians who work the queue: a Service Desk Technician holding
+only `view_team`/`view_assigned` cannot see a ticket submitted by
+someone outside their team, so they could not open it, be mentioned
+on it, or be notified about it — and the mention autocomplete
+dropped them. Rule: a caller holding `tickets.queue.view` or
+`tickets.queue.manage` additionally sees UNASSIGNED tickets, in
+both the list condition and the per-ticket check. Assigned tickets
+stay tier-gated. This is the product model, not a shortcut: the
+queue is how technicians find unassigned work.
+
+## 2026-11-26 — Ticket workstream: Gmail API over IMAP XOAUTH2
+
+The Gmail provider uses the Gmail API (REST via httpx) rather than
+IMAP XOAUTH2, because one credential path covers send + poll, it
+adds no new dependencies (the Google client libraries are heavy),
+messages arrive as base64url RFC822 feeding the existing ingest
+parser unchanged, and read/unread is a label operation. The
+trade-off is explicit: the Gmail provider does not send attachments
+yet — it raises `EmailDeliveryError` rather than silently dropping
+them. No app passwords anywhere in the design: OAuth2 code flow,
+DB-stored state (10-min, single-use), tokens Fernet-encrypted
+server-side, auto-refresh, never logged.
+
+## 2026-11-26 — Ticket workstream: mailbox-role provider falls back to the global provider
+
+When a mailbox role's Gmail mailbox is not connected yet,
+`resolve_mailbox_provider` falls back to the global provider (the
+delivery row records which provider actually sent it — visible
+fallback, never false success) instead of failing every reply/ack
+with 503. Failing with 503 until the OAuth grant completes was
+considered and rejected: it would break the product in the interim.
+The role's connected status is visible at
+`GET /api/v1/email/mailboxes/roles`.
+
+## 2026-11-26 — Ticket workstream: `require_any_permission` is a factory, not a check
+
+Calling the dependency factory inline in an endpoint body returns
+the dependency callable and checks nothing — 23 inline call sites
+in the new routers were no-ops, so the new endpoints were
+effectively ungated until a workstream test caught a requester
+reaching the queue with a 200. The fix is
+`deps.check_any_permission(principal, {...})`, the plain-function
+form. Any future inline gate must use it; the factory is only for
+`Depends(...)`. See `docs/SECURITY.md` §14.
+
+## 2026-11-26 — Ticket workstream: one transaction per request (RLS context dies at commit)
+
+The RLS context is `SET LOCAL` to the transaction, so two patterns
+are bugs: building a response from an ORM object after
+`session.commit()` (the refresh SELECT runs with no context and
+raises — responses are built before commit), and doing DB work
+after a commit in the same request (mention notifications created
+after the comment commit ran with no org context and the INSERT
+violated the notifications policy — they now live in the same
+transaction as the comment, which is also the correct "only on
+successful save" semantics).
+
+## 2026-11-26 — Ticket workstream: org settings need a SECURITY DEFINER lookup from intake
+
+Email intake runs with no authenticated user, so the organizations
+SELECT policy (active membership required) hides the org row and
+`session.get(Organization, org_id)` returns None. That made the org
+priority matrix unreachable from intake: classified impact/urgency
+never produced a matrix priority (tickets fell back to "medium") —
+in production as well as in tests, since the poller also runs
+without a user. Migration 0025 adds
+`org_priority_matrix_overrides(org_id)`, a least-privilege SECURITY
+DEFINER function returning only that org's stored overrides,
+following the 0001 pre-auth lookup pattern; `intake_service`
+gained `compute_priority_for_org` (used by both the fresh-ingest
+and triage paths).
+
+## 2026-11-26 — Ticket workstream: internal-note visibility excludes `tickets:comment`
+
+The Employee/Requester role holds `tickets:comment` so requesters
+can add their own replies — but commenting does not entitle a
+requester to read staff internal notes. `_can_see_internal_notes`
+now requires a ticket-working permission (`tickets:update`,
+`tickets:assign`, `tickets:resolve`, or the dotted equivalents),
+and requesters cannot create internal notes (403).
+
+## 2026-11-26 — Ticket workstream: classification rules, not AI, are the deliverable
+
+Phase 5 `generate` is an honest 501 with no AI provider, so email
+classification is a configurable rules engine
+(`email_classification_rules`: match conditions + set fields +
+priority order, first matching active rule wins, provenance
+`"rule"` on the ticket). No AI classification is claimed anywhere.

@@ -108,6 +108,50 @@ failed delivery is recorded in `email_deliveries` and the `report.generated`
 audit metadata, and the next scheduled run re-sends. `last_status`
 reflects generation only. See DECISIONS.md for the rationale.
 
+## Gmail provider (ticket workstream, Nov 26, 2026)
+
+A Gmail provider sits alongside Resend on the same
+`EmailProvider` abstraction (`app/services/gmail_service.py`).
+Gmail API (REST via httpx — no new dependencies), not IMAP XOAUTH2:
+one credential path covers send + poll, messages arrive as
+base64url RFC822 feeding the existing ingest parser unchanged. See
+`docs/DECISIONS.md` for the full justification.
+
+- **Mailbox roles:** `support` / `notifications` / `tickets`,
+  configured via env vars (`NULL_MAILBOX_SUPPORT_ADDRESS` etc.,
+  defaults `nullitsmsupport@gmail.com` /
+  `notificationsnull@gmail.com` / `nulltickets@gmail.com`;
+  `NULL_MAILBOX_*_PROVIDER`, default `gmail`). Moving to
+  support@nullitsm.com / notifications@nullitsm.com /
+  tickets@nullitsm.com is config-only. Status per role:
+  `GET /api/v1/email/mailboxes/roles`.
+- **OAuth:** code flow, DB-stored state (10-min, single-use),
+  tokens Fernet-encrypted in `mailbox_oauth_tokens`, auto-refresh,
+  never logged, never returned. Consent grants are Miah's steps —
+  the provider code is ready to connect; live Gmail verification is
+  deferred (third account nulltickets@gmail.com unconfirmed).
+- **Fallback:** until a role's Gmail mailbox is connected, its
+  mail falls back to the global provider; the delivery row records
+  which provider actually sent it (never a false success).
+- **Limits:** the Gmail provider does not send attachments yet — it
+  raises `EmailDeliveryError` rather than silently dropping them.
+  Polling dispatches Gmail mailboxes to the API (`messages.list` +
+  `messages.get`); the manual poll endpoint and the 5-minute beat
+  both cover it.
+
+## Email classification rules (ticket workstream, Nov 26, 2026)
+
+`email_classification_rules` (CRUD at
+`/api/v1/email/classification-rules`): match conditions
+(`subject_contains`, `body_contains`, `from_domain`, `to_address`)
++ set fields (`category`, `subcategory`, `request_type`, `impact`,
+`urgency`, `affected_service`) + `priority_order`; first matching
+active rule wins; provenance `"rule"` on the ticket. No AI provider
+exists — the rules engine IS the classification. Classified
+impact/urgency produce a matrix priority via
+`compute_priority_for_org` (migration 0025 SECURITY DEFINER lookup,
+because intake runs without a user context).
+
 ## Live acceptance status (Nov 26, 2026)
 
 - The key is verified working via the `custom.resend` connector

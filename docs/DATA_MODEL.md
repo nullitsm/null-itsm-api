@@ -159,6 +159,75 @@ Organization Administrator holds it via `*`. `invitation_days` is
 now **2** (48-hour invitation expiry) and `app_url` (default
 `https://nullitsm.github.io`) builds the accept links.
 
+## Ticket workstream (implemented, migrations 0024–0025, Nov 26, 2026)
+
+New columns on `tickets`: `assignment_group_id` → `assignment_groups`
+(SET NULL), `assignment_state` (`unassigned | group_assigned |
+technician_assigned`, default `unassigned`), `source`
+(`portal | email | technician | api`, default `portal`),
+`request_type`, `subcategory`, `affected_service`,
+`affected_asset_id` → `assets` (SET NULL), `impact`, `urgency`,
+`field_provenance` JSONB (per-field `auto_populated | user_provided |
+system_inferred`), `original_submission` JSONB (the request verbatim),
+`classification` JSONB (`{rule_id, rule_name, provenance: "rule",
+fields}`). New columns on `memberships`: `department_id` →
+`departments`, `team_id` → `teams` (both nullable, SET NULL) — team
+membership drives the `view_team` visibility tier. `email_mailboxes`
+gains nullable `oauth_token_id` → `mailbox_oauth_tokens`, and
+`password_encrypted` becomes nullable (OAuth mailboxes have no
+password). `email_messages` gains `review_reason` (e.g.
+`unknown_sender`). `EmailMailbox.protocol` gains `gmail`.
+
+- `assignment_groups` (`organization_id`, `name` unique per org,
+  `description`, `manager_id` → `users`, `is_active`,
+  `supported_categories` JSONB, `escalation_config` JSONB) +
+  `assignment_group_members` (`group_id`, `user_id`, unique pair).
+  Standard org-scoped RLS. 12 defaults seeded at registration and
+  backfilled for existing orgs (migration 0024).
+- `ticket_assignment_history` (append-only: `ticket_id`,
+  `actor_id`, `previous_assignee_id`, `new_assignee_id`,
+  `previous_group_id`, `new_group_id`, `action`
+  `assigned | group_assigned | reassigned | returned_to_queue`,
+  `reason`) + `ticket_events` (append-only unified timeline:
+  `ticket_id`, `event_type`, `actor_id`, `summary` JSONB).
+- `ticket_mentions` (`comment_id`, `ticket_id`,
+  `mentioned_user_id`, `mentioned_by_id`; unique per
+  comment+mentioned user; append-only).
+- `email_classification_rules` (`organization_id`, `name`,
+  `description`, `match_conditions` JSONB, `set_fields` JSONB,
+  `priority_order`, `is_active`). First matching active rule wins.
+- `mailbox_oauth_tokens` (`organization_id`, `role`
+  `support | notifications | tickets` unique per org, `email_address`,
+  `access_token_encrypted`, `refresh_token_encrypted`,
+  `token_type`, `scope`, `expires_at`) — Fernet-encrypted, never
+  returned by the API.
+- `gmail_oauth_states` (`organization_id`, `state_hash` SHA-256,
+  `role`, `requested_by_id`, `expires_at`) — **no RLS by design**:
+  the OAuth callback is an unauthenticated browser redirect from
+  Google; rows hold only a state hash, an org id, and a role.
+  Single-use, 10-minute expiry.
+
+Functions: `org_priority_matrix_overrides(p_org_id)` (migration
+0025, SECURITY DEFINER, `null_app` EXECUTE) returns only the stored
+`priority_matrix` overrides from an org's settings — the
+organizations SELECT policy requires an active membership, which
+unauthenticated email intake has, so the matrix is otherwise
+unreachable from the ingest path.
+
+Permission catalog: 142 codes after the workstream (was 117). New
+dotted codes (`tickets.view_assigned`, `tickets.view_team`,
+`tickets.view_organization`, `tickets.create`,
+`tickets.update_assigned`, `tickets.assign`, `tickets.escalate`,
+`tickets.resolve`, `tickets.delete`, `tickets.queue.view`,
+`tickets.queue.manage`, `tickets.assign_group`, `tickets.reassign`,
+`assignment_groups.view/create/update/manage_members/manage_escalations`,
+`vulnerabilities.view/view_details/create_remediation_ticket/run_scan/manage`,
+`endpoints.view/manage/execute_commands`, `patching.view/deploy`,
+`assets.view`); the colon codes stay as legacy aliases and
+enforcement accepts either form. Role templates grant both forms.
+One pre-existing duplicate `reports:manage` catalog entry was
+removed (Phase 4 duplicate, dead row under ON CONFLICT).
+
 ## Later phases — designed, not yet built
 
 ### Phase 3 — Endpoint + security engine (BUILT, Nov 26, 2026)
@@ -204,17 +273,31 @@ NIST CSF / CIS, `grc_evidence`, `grc_assessments`, `grc_exceptions`),
 **Honesty rule:** GRC features help customers manage compliance; they do
 NOT make NULL certified — never claim certification.
 
-### Phase 5 — Commercial SaaS
-`subscriptions` (+ `plans`, `plan_features`, `entitlements`),
-`usage_meters` (users, endpoints, storage, API calls),
-`invoices` (billing integration architecture only — no real payments until
-the provider + production credentials are approved), `tenants`
-(platform-side tenant health/subscription status — the Platform Admin
-Console), `backups` + `restore_tests` (backup/DR, RTO/RPO),
+### Phase 5 — Commercial SaaS (BUILT, Nov 26, 2026)
+
+Migration 0020. `subscription_plans` (shared catalog, NO RLS —
+same precedent as `permissions`), `org_subscriptions` (one row per
+org; status `trialing | active | past_due | suspended | cancelled`),
+`usage_events` (append-only metering feed: SELECT + INSERT only),
+`usage_snapshots` (monthly rollup, unique org+period),
+`billing_providers` (registry; readable by any authenticated identity,
+writable by platform identity only), `ops_alert_rules` +
+`ops_alerts` (platform identity only; alerts have NO foreign key to
+the rule so deleting a rule does not erase history), `ai_suggestions`
+(status `pending | approved | rejected | applied | expired`).
+SECURITY DEFINER functions: `ops_platform_counts()`,
+`platform_tenant_health(uuid)`, `platform_set_org_active(uuid, boolean)`,
+`platform_revoke_org_sessions(uuid)`, `platform_usage_feed(uuid, int)`.
+New permission codes: org `ai:read` / `ai:manage`; platform
+`platform:ops:read` / `platform:ops:manage`. Migration 0020 also
+re-syncs template grants for existing system-template roles (see
+`docs/DECISIONS.md`).
+
+### Later phases — designed, not yet built (remaining)
+
 `threat_indicators` + `threat_actor_notes` (NULL Threat Intelligence,
-building on the live threat map), `ai_suggestions`
-(NULL Intelligence — AI suggestions REQUIRE human approval for
-consequential actions).
+building on the live threat map), `backups` + `restore_tests` (the
+Phase 5 backup/DR procedures are scripts + a runbook, not tables).
 
 ## Cross-module linking (the unified-model promise)
 A vulnerability links to its endpoint, its remediation ticket, its patch

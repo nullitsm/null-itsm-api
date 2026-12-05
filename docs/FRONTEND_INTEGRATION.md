@@ -501,3 +501,93 @@ mapping for the frontend track:
   version → 409); flag list with per-org evaluate; status incidents +
   updates, and the public page `GET /status/public/{org_slug}`
   (no auth) for embedding.
+
+## 11. Phase 5 — subscriptions, billing, tenants, ops, AI (backend ready, Nov 26, 2026)
+
+Full endpoint tables are in `docs/API_CONTRACT.md` §10. Screen
+mapping for the frontend track:
+
+- **Subscriptions / usage** (`/api/v1/subscriptions`): plan list for a
+  pricing page; per-org usage view shows live usage vs limits with
+  `remaining` and `over_limit` flags — render those, do not compute
+  limits client-side. A 403 with `detail.code === "limit_exceeded"`
+  is the plan-cap signal: show which dimension hit the cap and the
+  plan name, and offer the upgrade path (no upgrade flow exists yet —
+  do not invent one). Orgs with no subscription show `limits: null`
+  (unlimited) — render that as "no plan" rather than zero.
+- **Billing** (`/api/v1/organizations/{id}/billing`): show the
+  subscription + `billing_configured: false` with the note verbatim
+  until a provider is approved. There is no checkout UI to build —
+  checkout/invoice are 501s by design.
+- **Tenant health (platform console)** (`/api/v1/platform/tenants`):
+  health view + usage overview + suspend/reactivate. Suspend shows
+  the `sessions_revoked` count in its confirmation; reactivate notes
+  that users must sign in again.
+- **Ops** (`/api/v1/ops`): metrics dashboard (live values, never
+  cached client-side for long); alert-rule builder over the three
+  supported metrics; alerts list with firing/resolved filter;
+  evaluate-now button calls `POST /ops/evaluate`.
+- **AI suggestions** (`/api/v1/organizations/{id}/ai`): list with
+  status filter; approve/reject buttons; apply button only on
+  approved suggestions (apply on anything else 400s). The apply
+  result returns the created ticket number — link to it. `POST
+  /ai/generate` is a 501: do not offer a "generate" button.
+- **Suspension UX:** a 403 whose detail contains "suspended" means
+  the org is suspended — show the "contact NULL support" message,
+  not a generic permission error.
+
+## 12. Ticket workstream (backend ready, Nov 26, 2026)
+
+Full endpoint tables are in `docs/API_CONTRACT.md` §11. Screen
+mapping for the frontend track:
+
+- **Personalized dashboards** (`GET /dashboards/me`): render the
+  widgets the backend returns — they are derived from the caller's
+  effective permissions, so do not hardcode a widget set per role.
+  `GET /me/permissions` gives the permission list + module access
+  map for nav gating. Counts come from the live database.
+- **Ticket list/detail**: the backend enforces visibility tiers
+  server-side — a ticket outside the caller's tier is a 404, so the
+  frontend must not filter or hide anything client-side and must not
+  treat a 404 as an error to retry. Requesters see public replies
+  only; internal notes are staff-only (the API filters them).
+- **Central queue** (`GET /tickets/queue`): counts + filters +
+  search + sort + pagination + bulk-assign. `total` is the filtered
+  count, `unassigned` the queue-wide count. The queue is the only
+  place unassigned tickets are listed for technicians.
+- **New Ticket / intake** (`GET /tickets/intake/context`,
+  `POST /tickets/intake`): the requester profile and device list
+  come from the backend — never trust a frontend org id or a
+  typed-in requester. The group dropdown pulls ACTIVE groups from
+  `GET /assignment-groups` (configurable per org, never hardcoded);
+  selecting a group is optional. Priority is computed by the backend
+  from impact/urgency — do not compute it client-side, and do not
+  send a `priority` (it is ignored unless the caller may override).
+- **Assignment groups** (`/assignment-groups`): CRUD + members +
+  workload for the admin Groups screen. Deleting a group with
+  tickets is refused (400) — surface the message.
+- **Assign modal** (`GET /tickets/eligible-technicians`): the list
+  is dynamic — never hardcode technician names. `?ticket_id=` uses
+  that ticket's group; `?group_id=` filters to group members.
+  Entries carry name, initials, email, job title (role names),
+  groups, status. The assign POST re-verifies eligibility
+  server-side; a 400 means the person became ineligible — show it.
+- **@mentions**: internal-note composer sends structured
+  `mentions: [user_id]` (not plain-text @names); autocomplete is
+  `GET /tickets/{id}/mentions/autocomplete?q=`. Notifications appear
+  in the bell via `GET /notifications` (`?type=mention`,
+  `GET /notifications/unread-count`); opening one revalidates ticket
+  access server-side. Public replies never trigger mentions.
+- **Email**: classification rules are admin-configured at
+  `/email/classification-rules` (no AI — do not offer an AI
+  classify toggle). Gmail mailbox connection is
+  `GET /email/mailboxes/gmail/authorize?role=` → Google consent →
+  callback page; connection status is at
+  `GET /email/mailboxes/roles`. Until a role's Gmail mailbox is
+  connected, replies fall back to the global provider (the delivery
+  row says which provider sent it) — show the connected status,
+  do not block replies.
+- **Still open for the frontend:** the CORS dev-origin fix (add
+  127.0.0.1:8124 + localhost:8124 and/or accept `NULL_ENV=dev`) and
+  the 422 `errors`-key handling the staging client already has but
+  the backend's shipped JS client lacks.

@@ -342,18 +342,178 @@ generate + schedule, webhooks, integrations, API keys + live key auth,
 GRC, releases, feature flags, status incidents + public page, OpenAPI
 523 operations across 351 paths, 528 routes total).
 
-## Phase 5 — Commercial SaaS (PLANNED)
+## Phase 5 — Commercial SaaS (COMPLETE, Nov 26, 2026)
 
 | Feature | Tier | Status |
 |---|---|---|
-| Onboarding | — | Planned |
-| Subscriptions / entitlements / limits / usage metering | **Tier 1** | Planned (permissions defined in Phase 1; endpoints here) |
-| Billing integration (architecture only — no real payments until provider + production credentials are approved) | **Tier 1** | Planned |
+| Onboarding | — | Done (Phase 1 registration + guided onboarding; Phase 5 wires the trial subscription into it) |
+| Subscriptions / entitlements / limits / usage metering | **Tier 1** | **Done** — migration 0020; plans (starter/professional/enterprise), trial at registration, live usage (seats/endpoints/tickets/storage), 403 `limit_exceeded` enforcement, monthly snapshots |
+| Billing integration (architecture only — no real payments until provider + production credentials are approved) | **Tier 1** | **Done (architecture only)** — provider registry (`none` configured, `stripe` not_configured); checkout/invoice are honest 501s; no credentials accepted or stored |
 | Platform Admin Console (admin directory, tenants, support tools, platform audit — API done in Phase 1; console UI is frontend work) | **Tier 1** | Backend done; UI planned |
-| Multi-tenant administration, tenant health, usage monitoring | **Tier 1** | Planned |
-| Backup / disaster recovery (automated backups, tested restoration, RTO/RPO, multi-zone) | **Tier 1** | Planned — **needs infra approval** |
-| Security testing + monitoring (incl. NULL's own vuln management, secrets/KMS, anomaly detection) | **Tier 1** | Planned |
-| Production readiness (availability targets, incident response, service health reporting) | — | Planned |
+| Multi-tenant administration, tenant health, usage monitoring | **Tier 1** | **Done** — tenant health + usage overview, suspend/reactivate (sessions revoked), platform plan assignment |
+| **Organization Management dashboard (backend)** | **Tier 1** | **Done** — migration 0021; directory (list/search/paginate), platform-side provisioning (one provisioning path with public registration), per-org usage + audit history, suspend/reactivate, subscription management. Screen itself is frontend work. |
+| Backup / disaster recovery (automated backups, tested restoration, RTO/RPO, multi-zone) | **Tier 1** | **Done (procedures + test scripts)** — `scripts/backup_postgres.sh`, `scripts/restore_postgres.sh`, `scripts/test_backup_restore.sh`, `docs/DR_RUNBOOK.md`; RTO 4h / RPO 1h are TARGETS; multi-zone still needs infra approval |
+| Security testing + monitoring (incl. NULL's own vuln management, secrets/KMS, anomaly detection) | **Tier 1** | **Done in Phase 6 (code)** — CI security job (pip-audit, bandit, gitleaks, fail on findings); dependency audit (FastAPI 0.165/Starlette 1.10, 12 CVEs closed); locked `requirements.txt`; KMS still AWS-gated (see `docs/PRODUCTION_CHECKLIST.md`) |
+| Production readiness (availability targets, incident response, service health reporting) | — | **Done in Phase 6 (code + runbook)** — fail-closed production config, forced password change, login throttle, refresh reuse detection, portal MFA, `docs/PRODUCTION_CHECKLIST.md`; CI workflow still untested in GitHub Actions; availability targets still need infra approval |
+
+**Phase 5 detail (migration 0020, `alembic/versions/0020_phase5_subscriptions_ops.py`):**
+new tables `subscription_plans`, `org_subscriptions`, `usage_events`,
+`usage_snapshots`, `billing_providers`, `ops_alert_rules`, `ops_alerts`,
+`ai_suggestions`; SECURITY DEFINER functions `ops_platform_counts()`,
+`platform_tenant_health(uuid)`, `platform_set_org_active(uuid, boolean)`,
+`platform_revoke_org_sessions(uuid)`, `platform_usage_feed(uuid, int)`.
+New permission codes: org `ai:read` / `ai:manage`; platform
+`platform:ops:read` / `platform:ops:manage`. **Migration fix:** 0020
+also re-syncs template grants for existing roles — role permissions
+are materialized rows, so pre-existing Organization Administrator and
+Platform Super Admin roles would otherwise lack the new codes (the
+`*` templates are re-applied; custom roles are untouched, new codes
+are opt-in there).
+
+**New endpoints:** `/api/v1/subscriptions/*` (plans, per-org usage,
+usage history/events, snapshot), `/api/v1/organizations/{id}/billing`
+(org view), `/api/v1/platform/billing/*` (providers, configure,
+checkout/invoice 501s, usage feed), `/api/v1/platform/tenants`
+(directory with `?search=` + pagination; platform-side provisioning),
+`/api/v1/platform/tenants/{id}` (details),
+`/api/v1/platform/tenants/{id}/health`,
+`/api/v1/platform/tenants/usage`, `/api/v1/platform/tenants/{id}/usage`,
+`/api/v1/platform/tenants/{id}/audit`, suspend/reactivate, platform plan
+assign/cancel, `/api/v1/ops/*` (metrics, alert rules, alerts, evaluate),
+`/api/v1/organizations/{id}/ai/*` (suggestions, approve/reject/apply,
+generate 501). Celery beat: `null.tasks.evaluate_ops_alerts` (5 min),
+`null.tasks.snapshot_usage_monthly` (day 1, 00:05).
+
+**Migration 0021 (`alembic/versions/0021_org_management_dashboard.py`):**
+SECURITY DEFINER functions `platform_assign_subscription(uuid, text, text)`,
+`platform_cancel_subscription(uuid)`, `platform_org_audit(uuid, int, int, text)` —
+the platform plan-assign/cancel endpoints cannot use the ORM path
+(the org-scoped `org_subscriptions` RLS policy rejects a platform
+session's upsert). **Trap found in testing:** a function declared
+`RETURNS <composite>` that returns NULL still yields ONE all-NULL row
+from `SELECT * FROM f()` — callers must test the id column, never
+`row is None` alone (fixed in `subscription_service` assign/cancel and
+`tenant_service.tenant_health`, with a regression test). **Route-order
+rule:** static `/tenants/usage` is registered above `/tenants/{org_id}`
+— Starlette does not fall through on a UUID-parse 422.
+**Registration fix:** `register_organization` now flushes before
+returning (the session runs with `autoflush=False`); without it, the
+`org.registered` audit row only flushed at the caller's commit, after
+a platform caller restored the platform context, and violated the
+`audit_logs` RLS policy.
+
+**Verification (Nov 26, 2026):** full locked suite **445 passed, 0 failed**
+(`bash scripts/run_tests_locked.sh -q`, ~132s; 389 pre-Phase-5 + 56 Phase 5:
+subscriptions 8, billing 7, tenants 8, ops 7, ai 6, backup 1, security 4,
+openapi 2, org-management 13). `ruff check app tests scripts` clean.
+Live boot `scripts/live_boot_check.py`: **52/52 checks passed** (incl. the
+Phase 5 checks: plans seeded, starter trial, usage live, billing
+unconfigured, AI create→approve→apply→ticket, generate 501, snapshot,
+ops metrics, tenant health, providers, checkout 501, suspend→API 403→
+reactivate). Perf smoke: all p95 ≤ 18ms (limit 1000ms). OpenAPI:
+**557/557 operations with summaries, 59/557 with descriptions**
+(ratchet baseline 55). 564 routes total.
+
+## Phase 6 — Production security hardening (COMPLETE, Nov 26, 2026; NOT pushed)
+
+Code and configuration only. No AWS, no provisioning, no spend.
+Commits: `3e84264` (fail-closed production config + CORS), `02b0f29`
+(forced password change), `5ea6c1e` (login throttle + refresh reuse),
+`709397b` (test fixes for the forced-change contract + throttle guard),
+`d53905d` (CI security scanning + dependency audit),
+`e3036f1` (portal MFA + portal login throttle).
+
+| Item | Status |
+|---|---|
+| Fail-closed production config (JWT secret, DB passwords, Fernet key, CORS origins, debug) | **Done** — `Settings._validate_production`; `.env.example` documents every required production var |
+| Forced password change on first sign-in (platform-provisioned admins) | **Done** — migration 0022 (`must_change_password`); `password_change_required` + single-use token, no session; flag cleared + sessions revoked on change |
+| Automated security testing in CI | **Done (code)** — `security` job: pip-audit (fail on any vuln), bandit `-ll` (fail on Medium+), gitleaks (full history). Workflow still untested in GitHub Actions |
+| Scans run now + findings fixed/triaged | **Done** — pip-audit: 12 vulns in starlette 0.48.0 → FastAPI 0.165.0 / Starlette 1.10.0, now clean; bandit: B314 fixed with defusedxml, B104/B508 accepted with `# nosec` + justification, 0 Medium+; gitleaks: 1 test-secret allowlisted by fingerprint, now clean |
+| Failed-login handling | **Done** — per-account progressive delays (not lockout), Redis-backed, fails open; portal login covered too |
+| CORS production lockdown | **Done** — production requires explicit `NULL_CORS_ORIGINS` |
+| Session/token hardening | **Done** — refresh reuse family revocation (migration 0023 `revoked_reason`), logout revocation verified; no token material in logs (verified by grep in Commit 3) |
+| Audit-log tamper evidence | **Assessed, deferred** — hash-chaining needs a key outside the DB (Secrets Manager, AWS-gated); production control is external SIEM export (see `docs/PRODUCTION_CHECKLIST.md` §6) |
+| Dependency audit + pinning | **Done** — `requirements.txt` (78 pins, locked); orphans `pgserver` + `psutil` removed |
+| Production checklist + deployment runbook | **Done** — `docs/PRODUCTION_CHECKLIST.md` (code-ready vs AWS-gated, blockers marked) |
+| Phase 2 gaps | Portal MFA **fixed** (`POST /portal/auth/mfa`; explicit-org suspension check also fixed). SAML ACS **deferred** (needs JIT provisioning decision). Collision detection **deferred** (collaboration feature, not a security control) |
+
+**Known gaps remaining after Phase 6:** main-login failed-login /
+failed-MFA audit rows are discarded on the error path (`get_db`
+rolls back — pre-existing, documented in `docs/DECISIONS.md`; the
+portal MFA failure audit is persisted correctly). TOTP secrets are
+stored plaintext (KMS-gated). No independent penetration test. CI
+untested in GitHub Actions. The Phase 5 + Phase 6 push is blocked by
+the GitHub App 403 (remote head still `7fe5fcda`).
+
+**Verification (Nov 26, 2026):** full locked suite **476 passed, 0 failed**
+(445 Phase 5 baseline + 31 Phase 6: production config 15, password
+change 5, login throttle 8, portal MFA 3). `ruff check app tests scripts`
+clean. `python scripts/check_openapi.py` passed (63/560 descriptions).
+pip-audit on `requirements.txt`: no known vulnerabilities. bandit:
+no issues at Medium+. gitleaks: no leaks.
+
+## Ticket workstream — backend (COMPLETE, Nov 26, 2026; NOT pushed)
+
+All 8 ticket-workstream specs, backend only. Frontend comes later,
+after the registration-track frontend push lands.
+
+Commits: `19c6d2a` (models + migration 0024 + permission catalog),
+`bd701c9` (migration 0024 guard fix), `a10e432` (assignment groups,
+visibility tiers, dashboards, queue, intake, lifecycle, mentions),
+`784144f` (priority matrix, member team assignment, notification
+center), `c92542a` (services use `portal_service.next_ticket_number`),
+`3b44606` (email classification, ingest enrichment, Gmail provider),
+`f449b4e` (permission-gate + RLS + queue + visibility + OAuth-state +
+matrix-lookup fixes found by the workstream tests). Migrations 0024
+(new tables/columns) + 0025 (SECURITY DEFINER matrix lookup).
+
+| Spec | Status |
+|---|---|
+| 1. Personalized dashboards + visibility tiers | **Done** — `GET /dashboards/me`, `GET /me/permissions`; tiers `tickets.view_assigned` / `view_team` / `view_organization` enforced server-side on list/detail/comments/attachments/links/timeline; queue viewers additionally see unassigned tickets (see DECISIONS); requesters see public replies only |
+| 2. Central ticket queue | **Done** — `GET /tickets/queue` (counts by priority/category/source, filters, search, sort, pagination), `POST /tickets/queue/bulk-assign`; lifecycle Unassigned → Group → Technician → Reassigned → Returned to Queue with `ticket_assignment_history` + timeline events; SLA clocks start at creation; queue permissions `tickets.queue.view/manage`, `tickets.assign`, `tickets.assign_group`, `tickets.reassign` |
+| 3. Intelligent ticket intake | **Done** — `GET /tickets/intake/context` (requester profile + their devices), `POST /tickets/intake` (impact/urgency → priority via org matrix, provenance, original submission preserved); `GET/PUT /organizations/{id}/priority-matrix` (`sla:manage`); member `department_id`/`team_id` via member PATCH (migration 0024) |
+| 4. Intelligent email-to-ticket | **Done** — ingest enrichment (directory profile, devices, classification rules, ack email, HTML sanitization, attachment limits, unknown-sender review), classification rules CRUD (`/email/classification-rules`), replies via `deliver_email` through the tickets-role provider; internal notes never emailed |
+| 5. Gmail mailboxes | **Done (code; live verification deferred)** — Gmail API provider (REST via httpx, no new deps), OAuth code flow with DB-stored state (10-min, single-use), Fernet-encrypted tokens in `mailbox_oauth_tokens`, mailbox-role config via env vars (defaults: nullitsmsupport@gmail.com / notificationsnull@gmail.com / nulltickets@gmail.com, provider `gmail`); poller dispatches Gmail mailboxes; attachments not sent yet (raises loudly). Live Gmail verification needs Miah's OAuth consent grants; the third account (nulltickets@gmail.com) is unconfirmed |
+| 6. Assignment groups | **Done** — 12 defaults seeded at registration + backfilled for existing orgs (migration 0024); full CRUD + members + workload (`/assignment-groups`); tenant-isolated; requesters not required to select a group |
+| 7. Dynamic technician assignment | **Done** — `GET /tickets/eligible-technicians` (active, verified, ticket-working permission, group membership when group-assigned; never pending/unverified/deactivated/suspended/other-org/platform-only); assign/reassign re-verified at submit; previous assignment preserved in history |
+| 8. @mention notifications | **Done** — structured `mentions: [user_id]` on internal-note create; autocomplete (`/tickets/{id}/mentions/autocomplete`); one notification per uniquely mentioned technician after successful save; `GET /notifications/unread-count`, `?type=` filter, ticket-access revalidation on open; public replies never trigger mentions; mention emails off by default (`notifications.mention_email`) |
+
+**Real bugs found and fixed in this workstream** (see the boundary
+report for the full list): `require_any_permission` is a Depends
+factory — 23 inline calls were no-ops, so the new endpoints were
+ungated (fixed with `deps.check_any_permission`); building responses
+from ORM objects after `session.commit()` fails because the RLS
+context dies at commit (responses now built before commit);
+`get_queue` executed the unfiltered query for the page (filters were
+ignored); the organizations SELECT policy hides the org row from
+unauthenticated intake, so classified impact/urgency never produced
+a matrix priority (migration 0025 SECURITY DEFINER lookup);
+mention notifications created after the comment commit ran in a
+fresh transaction with no RLS context (now same transaction);
+`_can_see_internal_notes` wrongly treated `tickets:comment` as
+internal-note visibility; migration 0024 needed the 0022/0023
+guarded-add pattern (DuplicateColumn on fresh installs); two
+services imported the router's removed `_next_number` helper.
+
+**Known gaps remaining after the ticket workstream:** live Gmail
+verification deferred (OAuth grants + third account); Gmail provider
+does not send attachments yet (raises `EmailDeliveryError`); no AI
+classification (rules engine is the deliverable; Phase 5 `generate`
+is an honest 501); `central-ticket-queue-brief.md` does not exist
+(spec 2 came from the task message); no `job_title` column on User
+(eligible-technician entries return role names); CORS dev-origin fix
+still open (add 127.0.0.1:8124 + localhost:8124 and/or accept
+`NULL_ENV=dev`); the backend's shipped JS client still lacks the 422
+`errors`-key handling the staging client has.
+
+**Verification (Nov 26, 2026):** full locked suite **492 passed, 1
+skipped, 0 failed** (476 Phase 6 baseline + 17 new workstream
+tests; the 1 skip is the pre-existing Phase 5 backup test,
+`pg_dump` unavailable in this VM). `ruff check app` clean.
+`scripts/check_openapi.py` passed (596/596 summaries, 100/596
+descriptions). Live boot check: fresh DB, alembic to head (0025),
+`/health` ok, registration → 12 default groups seeded,
+`GET /dashboards/me` returns the permission-derived module map.
 
 ## Final navigation (product structure)
 Command Center (Overview, My Workspace, Notifications) · Service

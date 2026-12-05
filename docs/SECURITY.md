@@ -285,3 +285,244 @@ Rules enforced in the backend (not navigation visibility):
   emission run after the ticket write commits; a failing rule action
   is recorded on the run as failed/partial and never fails the ticket
   write, and `emit_event` never raises into the request.
+
+## 12. Phase 5 additions (Nov 26, 2026)
+
+- **Suspension is enforced at every identity path:** login,
+  select/switch-organization, MFA completion, refresh, Bearer <redacted>
+  principal resolution, API-key principal resolution, and portal
+  principal resolution all refuse a suspended org (403). Suspending
+  also revokes every live refresh session for the org. Multi-org users
+  keep their other, active orgs.
+- **Limit enforcement denies before mutation:** `check_limit` runs
+  before the ticket/invite/enroll/attachment write and writes the
+  `USAGE_LIMIT_EXCEEDED` audit row (committed before raising) so a
+  denied attempt is itself auditable. Denial is 403 with a
+  machine-readable detail — never 402.
+- **No-subscription orgs are unlimited by design:** the absence of a
+  subscription row means no limits, so dev/factory orgs and any org
+  created before Phase 5 keep working. A plan is only ever assigned
+  explicitly (registration trial, or a platform admin).
+- **Billing has no money path:** checkout/invoice are honest 501s; the
+  provider registry holds no secrets (`ConfigureProviderRequest` takes
+  non-secret settings only); no provider credential is accepted or
+  stored anywhere in Phase 5.
+- **Security headers:** `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`,
+  `Permissions-Policy: camera=(), microphone=(), geolocation=()`;
+  `Strict-Transport-Security` only when `NULL_ENV=production`.
+- **Rate limits (Phase 5):** a 2000/hour default on the shared limiter
+  plus 10/minute on both invitation-send endpoints (org + platform).
+  Registration stays 5/minute, login/MFA 10/minute, password-reset
+  5/minute.
+- **Ops alerting is platform-only:** `ops_alert_rules` / `ops_alerts`
+  are readable/writable only under a platform identity; the beat task
+  runs under a platform session with the nil UUID as its identity and
+  audits with `actor_id=None` (it is not a human — no real platform
+  user is impersonated). Webhook delivery from an alert rule is
+  best-effort with a 5s timeout and never raises into evaluation.
+- **AI suggestions cannot self-execute:** review (approve/reject) and
+  apply are separate human steps; apply is whitelisted to
+  `ticket.create` only and runs through the normal service layer as
+  the approver, with the monthly ticket cap applied. No AI provider is
+  connected (`POST /ai/generate` is a 501).
+- **Template-grant re-sync (migration 0020):** role permissions are
+  materialized rows, so new catalog codes are invisible to
+  pre-existing roles until granted. The migration re-applies the
+  system templates (`*` for Organization Administrator and Platform
+  Super Admin) to existing roles. Custom roles are never touched — new
+  codes are opt-in there, so no org's custom role silently gains a
+  permission.
+- **Org Management dashboard — tenant audit is platform-visible
+  (audited read, no support grant):** a platform admin reading a
+  tenant's audit history (`GET /tenants/{org_id}/audit`) is the same
+  class of read as health aggregates — it is itself audit-logged
+  (`PLATFORM_TENANT_AUDIT_READ`) but does not need a time-boxed
+  support grant. The per-user PII list (`GET /tenants/{org_id}/users`)
+  stays grant-gated (`platform:support:read`): aggregates and audit
+  metadata are operationally necessary for platform administration,
+  individual user records are not.
+- **Platform provisioning uses the one provisioning path:** the
+  platform-side `POST /tenants` calls the same
+  `registration_service.register_organization` as public registration
+  (two entry points, one implementation), so the org, admin,
+  membership, roles, departments, trial, and onboarding are created
+  identically. The platform-set admin password is never returned in
+  any response. **Phase 6:** the new admin must change it on first
+  sign-in — see section 13 (forced password change).
+- **Registration flushes before returning (Phase 5 fix):** the session
+  runs with `autoflush=False`, so `register_organization` now flushes
+  before returning, while still scoped to the new org. Without this,
+  the `org.registered` audit row only flushed at the caller's commit —
+  after a platform caller restored the platform (empty-org) context —
+  and the INSERT violated the `audit_logs` RLS policy. The public
+  endpoint's explicit flush after registration is now redundant but
+  harmless.
+
+## 13. Phase 6 additions (Nov 26, 2026) — production hardening
+
+- **Production config fails closed:** with `NULL_ENV=production` the
+  app refuses to boot with a placeholder or short (<32 chars) JWT
+  secret, a `CHANGE_ME` database password, a missing/invalid Fernet
+  field-encryption key, no explicit `NULL_CORS_ORIGINS`, or debug
+  enabled. All problems are reported at once, before serving. Every
+  required production variable is documented in `.env.example` and in
+  `docs/PRODUCTION_CHECKLIST.md`.
+- **CORS lockdown:** production requires at least one explicit
+  `NULL_CORS_ORIGINS` entry (fail closed if unset); development
+  accepts `development` or `dev` and adds the local frontend origins
+  (including :8124). A production boot without an OIDC issuer logs a
+  loud warning — Cognito is required by the runbook (see
+  `docs/PRODUCTION_CHECKLIST.md`).
+- **Forced password change for provisioned accounts:** accounts whose
+  password was chosen by someone else (platform provisioning via
+  `POST /tenants`, and the platform admin directory) carry
+  `must_change_password`. Their first sign-in returns
+  `password_change_required` with a short-lived, single-use
+  `password_change` token and NO session; the change endpoint clears
+  the flag, revokes all sessions, and audits. The token cannot call
+  any other endpoint. Public registration and invitation acceptance
+  leave the flag clear; a self-service password reset clears it.
+- **Per-account login throttle (delays, not lockout):** after 5 free
+  failed logins in a rolling 15-minute window, each further attempt
+  pays a doubling delay (2s, 4s, 8s, 16s, capped at 30s), applied
+  before the password check so the delay leaks nothing about account
+  existence. Unknown emails are counted too. The counter clears on
+  success and is only recorded while throttling is enabled (a disabled
+  throttle accumulates nothing). Redis down fails open; the 10/minute
+  IP rate limit still applies. Lockout was deliberately NOT chosen: a
+  lockout lets anyone deny a victim their account (see
+  `docs/DECISIONS.md`).
+- **Refresh-token reuse detection:** sessions carry `revoked_reason`
+  (`rotated` | `logged_out` | `revoked`). A ROTATED token presented
+  again past the 10-second grace window (`NULL_REFRESH_REUSE_GRACE_SECONDS`)
+  is treated as theft: the whole session family is revoked and
+  audited (`auth.session_revoked`, `reason=refresh_token_reuse`). A
+  replay inside the window is a concurrent-client retry (plain 401,
+  family intact); logged-out/admin-revoked tokens never trigger the
+  family kill.
+- **Portal sign-in matches the main login:** the portal used to reject
+  MFA-enabled users outright and its login had no IP limit or
+  per-account throttle. It now returns `mfa_required` + `mfa_token`
+  and completes MFA at `POST /portal/auth/mfa` (TOTP verified with
+  the same primitives as the main flow; the session is minted only
+  after the code verifies). Portal login carries the 10/minute IP
+  limit and the per-account throttle. The explicit-organization path
+  now enforces the Phase 5 rule that suspended organizations are
+  invisible to the portal (it previously checked the membership but
+  not the suspension).
+- **CI security scanning:** `.github/workflows/ci.yml` has a parallel
+  `security` job — pip-audit against the locked `requirements.txt`
+  (fails on any known vulnerability), bandit `-r app -ll` (fails on
+  Medium+), gitleaks over full history with `.gitleaks.toml`. The
+  workflow is still untested in GitHub Actions (the Phase 5 push is
+  blocked by the GitHub App 403) — the header says so.
+- **Dependency audit (Phase 6):** FastAPI 0.116.2 → 0.165.0 and
+  Starlette 0.48.0 → 1.10.0, closing 12 vulnerabilities (6 unique
+  CVEs, two in reachable paths: `request.form()` and per-request
+  `request.url` reconstruction). `defusedxml` replaces `xml.etree` in
+  the Greenbone XML parser (B314). Two accepted Medium findings carry
+  `# nosec` with written justification (0.0.0.0 dev bind; SNMPv2c
+  discovery). `requirements.txt` is the locked 78-pin set CI installs.
+  Orphan packages `pgserver` + `psutil` were removed (nothing imports
+  them; conftest uses the system PostgreSQL).
+- **Audit tamper evidence — assessed, not hash-chained:** `audit_logs`
+  / `platform_audit_logs` are append-only (no UPDATE/DELETE RLS
+  policy, no mutation path in the app), which stops application-level
+  tampering. It does NOT stop a database superuser, and hash-chaining
+  would not either without a key held outside the database — the HMAC
+  key would live in the same environment until Secrets Manager exists
+  (AWS-gated), and a chain head adds a serialization point on every
+  audit write. The production control is external: ship audit rows to
+  an append-only SIEM store (CloudWatch Logs / SIEM ingestion in the
+  runbook) and add HMAC hash-chaining with a Secrets-Manager-held key
+  as a post-launch hardening item. See `docs/DECISIONS.md`.
+- **Known gap, unchanged (pre-existing):** failed-login and
+  failed-MFA audit rows on the main login path are discarded — the
+  audit row is added to the session, then the 401 raises and `get_db`
+  rolls the transaction back before the row flushes. The portal MFA
+  failure audit does NOT have this problem: it sets the RLS org
+  context explicitly and commits before raising. Fixing the main-login
+  path the same way is deferred (it needs the audit write committed
+  independently of the login transaction).
+- **Phase 2 gaps, assessed in Phase 6:** SAML ACS still mints no
+  session — deferred, needs a product decision on JIT provisioning
+  and IdP MFA trust; the current behaviour is the safe default
+  (validates the assertion, returns the subject, never accepts an
+  unvalidated assertion as a login). Collision detection is still not
+  built — deferred, it is a collaboration feature, not a security
+  control. Portal MFA is FIXED (see above).
+
+## 14. Ticket workstream additions (Nov 26, 2026)
+
+- **Permission gates must be real checks, not dependency factories:**
+  `require_any_permission` is a FastAPI dependency factory — calling
+  it inline in an endpoint body returns the dependency and checks
+  nothing. All 23 inline call sites in the new routers were no-ops,
+  so the new endpoints were effectively ungated until the workstream
+  tests caught a requester reaching the queue with a 200. The fix is
+  `deps.check_any_permission(principal, {...})`, the plain-function
+  form, used at every inline gate. Any future inline gate must use
+  it; the factory is only for `Depends(...)`.
+- **RLS context dies at commit — one transaction per request:**
+  the RLS context is `SET LOCAL` to the transaction. Two failures
+  came from this: (a) building a response from an ORM object after
+  `session.commit()` — the refresh SELECT runs with no context and
+  raises; responses are now built before commit everywhere in the
+  new code; (b) mention notifications created after the comment
+  commit ran in a fresh transaction with no org context and the
+  INSERT violated the notifications policy — notifications are now
+  created in the same transaction as the comment (a rollback takes
+  them with it, which is also the correct "only on successful save"
+  semantics).
+- **Ticket visibility tiers + queue rule:** list/detail/comments/
+  attachments/links/timeline are filtered server-side by the
+  caller's tier (`view_organization` / `view_team` /
+  `view_assigned`; legacy `tickets:read` alone = organization tier).
+  A caller holding `tickets.queue.view` or `tickets.queue.manage`
+  additionally sees UNASSIGNED tickets at any tier. Outside the tier
+  a ticket is a 404, never a 403. Internal notes are visible only to
+  ticket-working staff — the Employee/Requester role holds
+  `tickets:comment` (for its own replies), and that does NOT entitle
+  it to read staff internal notes; requesters cannot create internal
+  notes either.
+- **Mention privacy:** mentions are structured `mentions: [user_id]`
+  validated server-side (org member, verified, active, can view the
+  ticket); autocomplete returns only mentionable users; access is
+  revalidated when a notification is opened; public replies never
+  trigger mentions; internal notes are never emailed to requesters;
+  mention emails are off by default (`notifications.mention_email`).
+  No cross-tenant mentions are possible — the candidate set is
+  org-scoped and the ticket check is per-org.
+- **Gmail OAuth token storage:** OAuth tokens live server-side only
+  in `mailbox_oauth_tokens`, Fernet-encrypted at rest
+  (`NULL_FIELD_ENCRYPTION_KEY`, fails closed without it), never
+  logged, never returned by the API. The OAuth state row
+  (`gmail_oauth_states`) holds only a SHA-256 state hash, an org id,
+  and a role — no RLS by design, because the callback is an
+  unauthenticated browser redirect from Google; states are
+  single-use with a 10-minute expiry. Tokens auto-refresh on use;
+  a failed refresh marks the mailbox disconnected (never a false
+  success). No app passwords anywhere in the design. **Live Gmail
+  verification is deferred** — it needs Miah's OAuth consent grants
+  for the three Gmail accounts (the third, nulltickets@gmail.com, is
+  still unconfirmed as created).
+- **System-context data access:** email intake runs with no
+  authenticated user, so the organizations SELECT policy (active
+  membership required) hides the org row. Migration 0025 adds the
+  least-privilege SECURITY DEFINER function
+  `org_priority_matrix_overrides(org_id)`, which returns only that
+  org's stored matrix overrides — the same pattern as the 0001
+  pre-auth lookup functions. It is the only way the ingest path
+  reads org settings.
+- **Email ingest hardening:** HTML is sanitized with a stdlib
+  HTMLParser stripper (no bleach in deps); attachments are
+  metadata-only (10 MB cap, executables blocked); the Gmail provider
+  raises loudly on attachments rather than silently dropping them;
+  unknown senders are stored with `review_reason: "unknown_sender"`
+  and no ticket is created; spoofing protection comes from the
+  verified-route org identification (never a sender-provided org id)
+  plus the existing SPF/DKIM-aware ingest checks.
+- **Known gaps, unchanged from the workstream:** TOTP secrets are
+  still plaintext (KMS-gated); no independent penetration test; CI
+  untested in GitHub Actions.

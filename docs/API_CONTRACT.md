@@ -204,11 +204,11 @@ present, else the remote address). Redis-backed when available.
 | `POST /api/v1/auth/mfa/challenge` | 10/minute |
 | `POST /api/v1/auth/register` | 5/minute |
 | `POST /api/v1/auth/password-reset/request` | 5/minute |
+| `POST /api/v1/organizations/{org_id}/invitations` | 10/minute (Phase 5) |
+| `POST /api/v1/platform/admin-invitations` | 10/minute (Phase 5) |
+| All other endpoints | 2000/hour default (Phase 5) |
 
-No other Phase 1 endpoint is rate-limited. Exceeding a limit returns
-`429`. The client must surface the 429 message and not retry in a tight
-loop; the sign-in UI should disable the submit button briefly after a
-429 rather than letting the user hammer it.
+Exceeding a limit returns `429`. The client must surface the 429 message and not retry in a tight loop; the sign-in UI should disable the submit button briefly after a 429 rather than letting the user hammer it. Tests disable the limiter (`limiter.enabled = False` in `tests/conftest.py`).
 
 ## 6. Tenant isolation (RLS) contract
 
@@ -255,7 +255,7 @@ URL. Response shapes use the Pydantic schemas in `app/schemas.py`.
 
 | Method | Path | Auth / Perm | Request body | Response |
 |---|---|---|---|---|
-| POST | `/api/v1/auth/login` | None (10/min) | `{email, password}` | `LoginResponse`: `{status: ok\|mfa_required\|org_required\|no_org, access_token?, refresh_token?, mfa_token?, org_select_token?, user_id?, organizations?}` |
+| POST | `/api/v1/auth/login` | None (10/min) | `{email, password}` | `LoginResponse`: `{status: ok\|mfa_required\|org_required\|no_org\|password_change_required, access_token?, refresh_token?, mfa_token?, org_select_token?, password_change_token?, user_id?, organizations?}` — a provisioned account returns `password_change_required` with a short-lived token and no session; see `/password-change` below. |
 | POST | `/api/v1/auth/register` | None (5/min) | `{org_name, org_email, website?, industry?, org_size? (1-10\|11-50\|51-200\|201-1000\|1000+), admin_name, admin_email, password}` (password min 12) | `OrganizationRegisterOut` (201): `{organization, user_id, access_token, refresh_token}` — creates the org, first admin, owner membership, Organization Administrator grant, default settings + departments, and the onboarding record, then signs the admin in. 409 when the admin email already exists. **Never creates a platform administrator.** |
 | POST | `/api/v1/auth/mfa/challenge` | None (10/min) | `{mfa_token, code}` (6 digits) | `LoginResponse` (same shape as login) |
 | POST | `/api/v1/auth/select-organization` | Bearer `org_select_token` | `{organization_id}` | `TokenResponse`: `{access_token, refresh_token, token_type: "bearer"}` |
@@ -263,7 +263,8 @@ URL. Response shapes use the Pydantic schemas in `app/schemas.py`.
 | POST | `/api/v1/auth/refresh` | None (refresh token in body) | `{refresh_token}` | `TokenResponse` (rotated pair) |
 | POST | `/api/v1/auth/logout` | Bearer | `{refresh_token}` | `{status: "ok"}` |
 | POST | `/api/v1/auth/password-reset/request` | None (5/min) | `{email}` | `{status: "ok", detail: "If an account exists, a reset link was sent."}` — always, even for unknown emails |
-| POST | `/api/v1/auth/password-reset/confirm` | None | `{token, new_password}` (min 12 chars) | `{status: "ok"}` |
+| POST | `/api/v1/auth/password-reset/confirm` | None | `{token, new_password}` (min 12 chars) | `{status: "ok"}` — a self-service reset also clears any outstanding forced-change flag. |
+| POST | `/api/v1/auth/password-change` | None | `{password_change_token, new_password}` (min 12 chars) | `{status: "ok"}` — Phase 6 forced change: the token comes from a login that returned `password_change_required`; it authorises exactly this call (not a session), the flag is cleared and all sessions revoked. A replayed token fails 400. |
 | POST | `/api/v1/auth/invitations/accept` | None | `{token, full_name, password}` (password min 12) | `{status: "ok", user_id, organization_id, organization_slug}` |
 | GET | `/api/v1/auth/invitations/{token}` | None | — | `InvitationLookupOut`: `{organization_name, organization_slug, email, full_name, department, team, roles: string[], status, expires_at}` — the accept page's pre-filled, locked fields. 404 for an unknown/rotated token. |
 | POST | `/api/v1/auth/mfa/enroll` | Bearer | — | `{secret, otpauth_uri}` |
@@ -377,8 +378,9 @@ escalate to a privileged token.
 
 | Method | Path | Auth / Perm | Request body | Response |
 |---|---|---|---|---|
-| POST | `/api/v1/platform/auth/login` | None (10/min) | `{email, password}` | `{status: ok\|mfa_required, access_token?, refresh_token?, mfa_token?}` |
+| POST | `/api/v1/platform/auth/login` | None (10/min) | `{email, password}` | `{status: ok\|mfa_required\|password_change_required, access_token?, refresh_token?, mfa_token?, password_change_token?}` |
 | POST | `/api/v1/platform/auth/mfa-challenge` | None (10/min) | `{mfa_token, code}` (6 digits) | Token pair, access token with `mfa: true` |
+| POST | `/api/v1/platform/auth/password-change` | None | `{password_change_token, new_password}` (min 12 chars) | `{status: "ok"}` — Phase 6 forced change for a platform admin created by another admin; same single-use semantics as the org endpoint. |
 | POST | `/api/v1/platform/auth/refresh` | None (refresh token in body) | `{refresh_token}` | Rotated pair; `mfa` claim preserved from the session |
 | POST | `/api/v1/platform/auth/logout` | Bearer (platform) | `{refresh_token}` | `{status: "ok"}` |
 | POST | `/api/v1/platform/auth/mfa-enroll` | Bearer (platform) | — | `{secret, otpauth_uri}` |
@@ -392,7 +394,7 @@ escalate to a privileged token.
 | GET | `/api/v1/platform/outbox` | Bearer <redacted> `platform:users:manage` (MFA) | — | `OutboxOut[]`, newest first — the platform dev outbox (scope `platform`). |
 | GET | `/api/v1/platform/permissions` | Bearer + `platform:roles:read` | — | `PlatformPermissionOut[]`: `{code, module, description}` (17 codes) |
 | GET | `/api/v1/platform/admins` | Bearer + `platform:users:read` | — | `PlatformUserOut[]`: `{id, email, full_name, is_active, mfa_enabled, source, review_status, roles: string[]}` |
-| POST | `/api/v1/platform/admins` | Bearer + `platform:users:manage` (MFA) | `{email, full_name, password}` (min 12) | `PlatformUserOut` (201) |
+| POST | `/api/v1/platform/admins` | Bearer + `platform:users:manage` (MFA) | `{email, full_name, password}` (min 12) | `PlatformUserOut` (201) — the new admin is flagged `must_change_password` and must change the password on first sign-in (Phase 6 forced-change flow; login returns `password_change_required`). |
 | GET | `/api/v1/platform/admins/{id}` | Bearer + `platform:users:read` | — | `PlatformUserOut` |
 | PATCH | `/api/v1/platform/admins/{id}/suspend` | Bearer + `platform:users:manage` (MFA) | — | `PlatformUserOut` (400 on self-suspend) |
 | POST | `/api/v1/platform/admins/{id}/reactivate` | Bearer + `platform:users:manage` (MFA) | — | `PlatformUserOut` |
@@ -1026,3 +1028,228 @@ agent **polls**; the server never initiates a connection to a device.
 - Never invent inventory, scan results, or vulnerability findings — only
   report what the device actually observed (the same real-data-only rule
   as the rest of NULL).
+
+## 10. Phase 5 — subscriptions, billing, tenants, ops, AI (Nov 26, 2026)
+
+### 10.1 Subscriptions and usage — `/api/v1/subscriptions`
+
+| Method | Path | Auth / Perm | Response |
+|---|---|---|---|
+| GET | `/api/v1/subscriptions/plans` | Bearer `subscriptions:read` | `SubscriptionPlanOut[]` — starter (25 seats / 100 endpoints / 1000 tickets-mo / 10240 MB, $0), professional (50 / 250 / 2500 / 51200 MB, $49.00), enterprise (all limits `null` = unlimited, price `null` = contact sales) |
+| GET | `/api/v1/subscriptions/organizations/{org_id}` | Bearer `subscriptions:read` | `OrgSubscriptionOut` (404 when the org has no subscription) |
+| GET | `/api/v1/subscriptions/organizations/{org_id}/usage` | Bearer `usage:read` | `{subscription?, plan?, usage: {seats, endpoints, tickets, storage_mb}, limits: {…}, remaining: {…}, over_limit: {…}}` — limits `null` = unlimited |
+| GET | `/api/v1/subscriptions/organizations/{org_id}/usage/history` | Bearer `usage:read` | `UsageSnapshotOut[]` (monthly rollups) |
+| GET | `/api/v1/subscriptions/organizations/{org_id}/usage/events` | Bearer `usage:read` | `UsageEventOut[]` (`?limit=` 1–500, default 100) — append-only metering feed |
+| POST | `/api/v1/subscriptions/organizations/{org_id}/usage/snapshot` | Bearer `subscriptions:manage` | `UsageSnapshotOut` (upsert for the current month) |
+
+**Limit enforcement:** when a plan limit is exceeded the endpoint
+returns **403** with a machine-readable detail:
+`{code: "limit_exceeded", dimension, limit, current, plan}` — NOT 402.
+Enforced at invite (seats), ticket create (tickets/month), endpoint
+enroll (endpoints), attachment upload (storage_mb). Seats = active
+memberships + pending invitations (reserved at invite time; accepting
+is seat-neutral). **No subscription row = no limits** (dev/factory
+orgs are unlimited by design — this is what keeps the pre-Phase-5
+tests green). Registration assigns a 14-day starter trial.
+
+### 10.2 Billing — org view + platform registry (architecture only)
+
+| Method | Path | Auth / Perm | Response |
+|---|---|---|---|
+| GET | `/api/v1/organizations/{org_id}/billing` | Bearer `billing:read` | `{subscription?, providers: [{name, display_name, status}], billing_configured, note}` — `billing_configured` is false until a provider is approved and configured |
+| GET | `/api/v1/platform/billing/providers` | Platform `platform:billing:read` | `BillingProviderOut[]` — `none` (configured), `stripe` (not_configured) |
+| POST | `/api/v1/platform/billing/providers/{name}/configure` | Platform `platform:billing:manage` (MFA) | Configures non-secret settings. Only `none` succeeds; any real provider is a **501** — provider approval + production credentials are required first, and credentials are never accepted here |
+| POST | `/api/v1/platform/billing/checkout` | Platform `platform:billing:manage` (MFA) | **501** by design |
+| POST | `/api/v1/platform/billing/invoices` | Platform `platform:billing:manage` (MFA) | **501** by design |
+| GET | `/api/v1/platform/billing/usage-feed/{org_id}` | Platform `platform:billing:read` | `UsageEventOut[]` — the metering feed a provider would bill from |
+
+**No real payments, no provider credentials, no charges.** See
+`docs/BILLING.md`.
+
+### 10.3 Multi-tenant admin — `/api/v1/platform/tenants/*`
+
+| Method | Path | Auth / Perm | Response |
+|---|---|---|---|
+| GET | `/api/v1/platform/tenants` | Platform `platform:tenants:read` | `TenantOut[]` — organization directory; `?search=` case-insensitive substring on name/slug (service-side), `?limit=` (1–500, default 100), `?offset=` (default 0). A directory is a platform-admin tool, not a bulk export. |
+| POST | `/api/v1/platform/tenants` | Platform `platform:tenants:manage` (MFA) | `ProvisionedOrgOut` (201) — platform-side provisioning: org + first admin + starter trial (or `plan_slug`), through the ONE provisioning path (`registration_service.register_organization`), distinct from the public self-service flow. The admin password is set here and never returned; the new admin must change it on first sign-in (Phase 6 forced-change flow). Unknown plan → 400 and the org is NOT left behind (atomic). Duplicate admin email → 409. Audited `PLATFORM_TENANT_CREATED`. |
+| GET | `/api/v1/platform/tenants/{org_id}` | Platform `platform:tenants:read` | `TenantOut` — organization details (audited `PLATFORM_TENANT_READ`) |
+| GET | `/api/v1/platform/tenants/{org_id}/health` | Platform `platform:tenants:read` | `TenantHealthOut` — users (active/suspended), pending invites, endpoints (total/online), tickets (open/total/this month), onboarding step, plan + subscription status, storage_mb, last activity |
+| GET | `/api/v1/platform/tenants/usage` | Platform `platform:tenants:read` | `TenantUsageOut[]` — every tenant with live usage vs plan limits. NOTE: this static route is registered above `/tenants/{org_id}` — Starlette matches in registration order and `{org_id}` would otherwise swallow "usage" and 422 on UUID parsing. |
+| GET | `/api/v1/platform/tenants/{org_id}/usage` | Platform `platform:tenants:read` | `TenantUsageOut` — one tenant's usage vs plan limits (404 when the org does not exist) |
+| GET | `/api/v1/platform/tenants/{org_id}/audit` | Platform `platform:tenants:read` | `TenantAuditOut[]` — the tenant's audit history, newest first; `?limit=` (1–500, default 100), `?offset=`, `?action=` filter. The READ itself is audited (`PLATFORM_TENANT_AUDIT_READ`); tenant audit history is platform-visible like health aggregates (no support grant needed), while the per-user PII list stays grant-gated (`GET /tenants/{org_id}/users`, `platform:support:read`). |
+| POST | `/api/v1/platform/tenants/{org_id}/suspend` | Platform `platform:tenants:manage` (MFA) | `TenantHealthOut` with `is_active: false` + `sessions_revoked` count — org deactivated AND every refresh session revoked; login + API + refresh then 403 |
+| POST | `/api/v1/platform/tenants/{org_id}/reactivate` | Platform `platform:tenants:manage` (MFA) | `TenantHealthOut` with `is_active: true` (users sign in again — revoked refresh tokens stay revoked) |
+| POST | `/api/v1/platform/tenants/{org_id}/subscription` | Platform `platform:subscriptions:manage` (MFA) | `OrgSubscriptionOut` — assign/change a tenant's plan (audited to the platform log). Unknown plan → 400. Implemented via the SECURITY DEFINER function `platform_assign_subscription` (migration 0021) because the org-scoped `org_subscriptions` RLS policy rejects a platform session's ORM upsert. |
+| POST | `/api/v1/platform/tenants/{org_id}/subscription/cancel` | Platform `platform:subscriptions:manage` (MFA) | `OrgSubscriptionOut` with `status: cancelled` (data retained); 404 when the org has no subscription. Implemented via `platform_cancel_subscription` (migration 0021). |
+
+> **NULL-composite trap (migration 0021 functions):** a function declared
+> `RETURNS <composite>` that returns NULL still yields ONE row from
+> `SELECT * FROM f()` — with every column NULL. Callers must test the
+> id column (`row["id"] is None` / `row["org_id"] is None`), never
+> `row is None` alone. This bit the platform assign endpoint in
+> testing (unknown plan returned a 500 instead of a 400) and is fixed
+> in `subscription_service` (assign + cancel) and
+> `tenant_service.tenant_health`, with a regression test
+> (`test_cancel_without_subscription_is_404`).
+
+### 10.4 Operations monitoring — `/api/v1/ops`
+
+| Method | Path | Auth / Perm | Response |
+|---|---|---|---|
+| GET | `/api/v1/ops/metrics` | Platform `platform:ops:read` | `{db_latency_ms, redis_latency_ms, celery_queue_depth, failed_email_deliveries_1h, uptime_seconds, counts: {organizations, users, endpoints, open_tickets}}` — all measured live |
+| GET/POST | `/api/v1/ops/alert-rules` | Platform `platform:ops:read` / `:manage` (MFA) | `OpsAlertRuleOut` — metrics: `celery_queue_depth`, `db_latency_ms`, `failed_email_deliveries_1h`; comparison `gt`; channel `log` or `webhook` |
+| GET/PATCH/DELETE | `/api/v1/ops/alert-rules/{id}` | Platform `platform:ops:read` / `:manage` (MFA) | Single rule |
+| GET | `/api/v1/ops/alerts` | Platform `platform:ops:read` | `OpsAlertOut[]` (`?status=firing|resolved`) |
+| POST | `/api/v1/ops/evaluate` | Platform `platform:ops:manage` (MFA) | `{evaluated, results: [{rule_id, metric, observed, fired, alert_id}]}` — `fired` is true only when a NEW alert is created; a resolve is `fired=False` with the resolved alert's id. Same code path as the 5-minute beat task |
+
+### 10.5 NULL Intelligence — `/api/v1/organizations/{org_id}/ai/*`
+
+| Method | Path | Auth / Perm | Response |
+|---|---|---|---|
+| GET | `/api/v1/organizations/{org_id}/ai/suggestions` | Bearer `ai:read` | `AiSuggestionOut[]` (`?status=`) |
+| POST | `/api/v1/organizations/{org_id}/ai/suggestions` | Bearer `ai:manage` | `AiSuggestionOut` (201, status `pending`) |
+| GET | `/api/v1/organizations/{org_id}/ai/suggestions/{id}` | Bearer `ai:read` | `AiSuggestionOut` |
+| POST | `…/suggestions/{id}/approve` / `…/reject` | Bearer `ai:manage` | `AiSuggestionOut` (pending-only; 400 otherwise) |
+| POST | `…/suggestions/{id}/apply` | Bearer `ai:manage` | `{action, ticket_number, ticket_id}` for `ticket.create`; **501** for any other type (whitelist: `ticket.create` only); **403** when the monthly ticket cap is hit |
+| POST | `/api/v1/organizations/{org_id}/ai/generate` | Bearer `ai:manage` | **501** — no AI provider is connected |
+
+**Human approval is required for every consequential action.**
+Suggestions never execute on their own; apply runs through the normal
+service layer as the approver and is audited.
+
+### 10.6 Suspension semantics
+
+Suspended = `organizations.is_active = false`. Enforced at auth
+(login, select/switch-organization, MFA completion, refresh) and at
+principal resolution (`get_principal` / API-key principal / portal
+principal) — every request 403s with "This organization is suspended —
+contact NULL support". Suspending revokes all live refresh sessions.
+Portal users in a suspended org cannot authenticate. Multi-org users
+keep access to their other, active orgs (the suspended org is excluded
+from their org list).
+
+## 11. Ticket workstream — dashboards, queue, intake, groups, mentions, Gmail (Nov 26, 2026)
+
+### 11.1 Ticket visibility tiers
+
+Every ticket read is filtered server-side by the caller's effective
+tier: `tickets.view_organization` (all org tickets),
+`tickets.view_team` (tickets whose assignee or requester is in the
+caller's team, or the caller's own), `tickets.view_assigned`
+(assignee == caller or requester == caller). A caller holding only
+the legacy `tickets:read` (no tier code) is treated as the
+organization tier. A caller holding `tickets.queue.view` or
+`tickets.queue.manage` additionally sees UNASSIGNED tickets
+(`assignment_state == "unassigned"`) at any tier — the queue is how
+technicians find unassigned work. A ticket outside the caller's tier
+is indistinguishable from missing (404, never 403). Requesters see
+public replies only; internal notes are visible only to
+ticket-working staff (not to holders of `tickets:comment` alone) and
+requesters cannot create internal notes.
+
+### 11.2 Dashboards and permissions — `/api/v1/dashboards/me`, `/api/v1/me/permissions`
+
+| Method | Path | Auth / Perm | Response |
+|---|---|---|---|
+| GET | `/api/v1/dashboards/me` | Bearer (any) | `{organization_id, user_id, modules: [...], widgets: [...]}` — widgets derived from the caller's effective permissions, counts from the live database (open tickets, unassigned queue, my assigned, SLA breaches, etc.) |
+| GET | `/api/v1/me/permissions` | Bearer (any) | `{permissions: [...], modules: {module: bool}}` — the caller's effective permission codes + module access map |
+
+### 11.3 Central queue + assignment — `/api/v1/tickets/*`
+
+| Method | Path | Auth / Perm | Response |
+|---|---|---|---|
+| GET | `/api/v1/tickets/queue` | Bearer `tickets.queue.view` or `tickets.queue.manage` | `{total, unassigned, tickets: [TicketOut], counts: {by_priority, by_category, by_source}}` — `total` is the FILTERED count, `unassigned` the queue-wide count. `?status=&priority=&category=&source=&search=&sort=created_at_desc|created_at_asc|priority&limit=&offset=` |
+| POST | `/api/v1/tickets/queue/bulk-assign` | Bearer `tickets.queue.manage` or `tickets.assign` | `{results: [{ticket_id, status, assignee_id?, error?}]}` — each ticket is eligibility-checked; failures are per-ticket, never a whole-batch 500 |
+| GET | `/api/v1/tickets/eligible-technicians` | Bearer `tickets.assign` / `tickets:assign` / `tickets.update_assigned` / `tickets:update` | `EligibleTechnicianOut[]` — active, verified, ticket-working members only; `?ticket_id=` uses that ticket's group, `?group_id=` filters to group members. Never pending/unverified/deactivated/suspended/other-org/platform-only users. Entries carry name, initials, email, job title (role names — no `job_title` column exists), groups, status |
+| POST | `/api/v1/tickets/{id}/assign-group` | Bearer `tickets.assign_group` or `tickets.assign` | `TicketOut` — sets `assignment_group_id`, `assignment_state=group_assigned`; history + timeline + audit |
+| POST | `/api/v1/tickets/{id}/assign` | Bearer `tickets.assign` or `tickets.update_assigned` | `TicketOut` — assignee re-verified at submit; previous assignment preserved in history |
+| POST | `/api/v1/tickets/{id}/return-to-queue` | Bearer `tickets.reassign` or `tickets.assign` | `TicketOut` — clears assignee/group, `assignment_state=unassigned`; history + timeline + audit |
+| POST | `/api/v1/tickets/{id}/escalate` | Bearer `tickets.escalate` or `tickets:update` | `TicketOut` — priority steps up one level (low→medium→high→critical); timeline + audit |
+| GET | `/api/v1/tickets/{id}/assignment-history` | Bearer (tier-visible) | `AssignmentHistoryOut[]` — append-only, newest last |
+| GET | `/api/v1/tickets/{id}/timeline` | Bearer (tier-visible) | `{events: [...]}` — ticket events + comments merged chronologically; internal comments filtered by the same staff rule as the comments list |
+| DELETE | `/api/v1/tickets/{id}` | Bearer `tickets.delete` | 204 — hard delete + audit (`TICKET_DELETED`; audit rows persist by resource id) |
+
+`GET /api/v1/tickets` accepts the same filters plus
+`?assignment_state=&group_id=&assignee_id=`; list/detail/comments/
+attachments/links/timeline are all tier-filtered. `POST /api/v1/tickets`
+and `POST /api/v1/tickets/intake` share `ticket_service.create_ticket_record`
+(numbering, SLA stamp, audit, timeline, automation, subscription
+check) so every source creates identical tickets.
+
+### 11.4 Guided intake + priority matrix
+
+| Method | Path | Auth / Perm | Response |
+|---|---|---|---|
+| GET | `/api/v1/tickets/intake/context` | Bearer `tickets:create` | `{requester: {full_name, email, department, team, organization, user_id}, devices: [{asset_tag, name, type, endpoints...}]}` — requester profile + THEIR devices only |
+| POST | `/api/v1/tickets/intake` | Bearer `tickets:create` | `TicketOut` (201) — impact/urgency → priority via the org matrix; requester-supplied `priority` is ignored unless the caller holds the override permission (admin/technician); `affected_asset_id` must be the requester's own device (or the caller must hold the on-behalf permission); `field_provenance` records auto_populated / user_provided / system_inferred per field; `original_submission` preserves the request verbatim |
+| GET | `/api/v1/organizations/{org_id}/priority-matrix` | Bearer `sla:manage` | `{organization_id, matrix, overrides}` — effective matrix (defaults + stored overrides) |
+| PUT | `/api/v1/organizations/{org_id}/priority-matrix` | Bearer `sla:manage` | Same shape — `{"matrix": {"high:high": "high"}}` merges overrides; unknown keys or values → 400; audited `PRIORITY_MATRIX_UPDATED` |
+
+Default matrix: high:high→critical, high:medium→high,
+high:low→medium, medium:high→high, medium:medium→medium,
+medium:low→low, low:high→medium, low:medium→low, low:low→low.
+
+### 11.5 Assignment groups — `/api/v1/assignment-groups`
+
+| Method | Path | Auth / Perm | Response |
+|---|---|---|---|
+| GET | `/api/v1/assignment-groups` | Bearer `assignment_groups.view` | `AssignmentGroupOut[]` — active groups by default; `?include_inactive=true` |
+| POST | `/api/v1/assignment-groups` | Bearer `assignment_groups.create` | `AssignmentGroupOut` (201) — name unique per org (case-insensitive); supported categories from the ticket category list |
+| GET | `/api/v1/assignment-groups/{id}` | Bearer `assignment_groups.view` | `AssignmentGroupOut` |
+| PATCH | `/api/v1/assignment-groups/{id}` | Bearer `assignment_groups.update` | `AssignmentGroupOut` — name/description/manager/is_active/supported_categories/escalation_config |
+| DELETE | `/api/v1/assignment-groups/{id}` | Bearer `assignment_groups.update` | 204 — refused (400) while any ticket references the group |
+| GET | `/api/v1/assignment-groups/{id}/workload` | Bearer `assignment_groups.view` | `{group_id, open_tickets, unassigned_tickets, members: [{user_id, open_tickets}]}` |
+| GET/POST | `/api/v1/assignment-groups/{id}/members` | Bearer `assignment_groups.view` / `assignment_groups.manage_members` | Member list / add (body `{user_id}`; must be an active verified org member) |
+| DELETE | `/api/v1/assignment-groups/{id}/members/{user_id}` | Bearer `assignment_groups.manage_members` | 204 |
+
+The 12 defaults (Service Desk; Endpoint Management; Network
+Operations; Identity & Access Management; Security Operations;
+Systems & Cloud Infrastructure; Applications & Business Systems;
+Database Administration; Collaboration & Communications; IT
+Infrastructure; IT Operations; Change & Release Management) are
+seeded at registration and backfilled for existing orgs (migration
+0024). Groups are org-configurable via this API — never hardcoded in
+the frontend. The New Ticket group dropdown pulls ACTIVE groups from
+here; requesters are not required to select one.
+
+### 11.6 Email classification + Gmail — `/api/v1/email/*`
+
+| Method | Path | Auth / Perm | Response |
+|---|---|---|---|
+| GET/POST | `/api/v1/email/classification-rules` | Bearer `email:manage` (POST) / `email:read` (GET) | `ClassificationRuleOut[]` / 201 — `{name, description, match_conditions: {subject_contains[], body_contains[], from_domain, to_address}, set_fields: {category, subcategory, request_type, impact, urgency, affected_service}, priority_order, is_active}`; first matching active rule wins; no AI provider exists, so the rules engine IS the classification |
+| GET/PATCH/DELETE | `/api/v1/email/classification-rules/{id}` | Bearer `email:manage` | Single rule (PATCH: `is_active`, `priority_order`, `set_fields`, `description`, …) |
+| GET | `/api/v1/email/mailboxes/roles` | Bearer `email:manage` | `[{role, address, provider, connected, has_oauth_token}]` — per-role mailbox status; the role's provider falls back to the global provider until the Gmail grant completes (the delivery row records which provider actually sent it) |
+| GET | `/api/v1/email/mailboxes/gmail/authorize?role=` | Bearer `email:manage` | `{authorization_url}` — starts the Google OAuth code flow (DB-stored state, 10-min expiry, single-use; requires a signed-in user) |
+| GET | `/api/v1/email/mailboxes/gmail/callback` | Unauthenticated (state-validated) | Plain HTML success/failure page — exchanges the code, stores Fernet-encrypted tokens in `mailbox_oauth_tokens`, creates/updates the mailbox row |
+| POST | `/api/v1/email/mailboxes/{id}/disconnect` | Bearer `email:manage` | `{status: "disconnected"}` — revokes + deletes the stored tokens |
+
+Ingest behavior (unchanged surface, enriched internals): the same
+ticket model/DB/queue/assignment/SLA/audit as portal tickets;
+enrichment from the directory (department/team) and CMDB (assigned
+devices); classification rules applied before priority (matrix via
+`compute_priority_for_org` — the org row is unreadable without a
+user context, so migration 0025's SECURITY DEFINER lookup is used);
+HTML sanitized (stdlib stripper, no bleach); attachments metadata-only
+(10 MB cap, executables blocked); unknown senders → status
+`received`, `review_reason: "unknown_sender"`, no ticket;
+acknowledgment email from the tickets mailbox role (dev → outbox).
+Replies thread by Message-ID / References / In-Reply-To and are
+deduplicated; public replies are emailed, internal notes never are.
+The Gmail provider sends via the Gmail API (REST, httpx) and polls
+via `messages.list` + `messages.get` (base64url RFC822 → the existing
+ingest parser). **Gmail sending does not support attachments yet —
+it raises `EmailDeliveryError` rather than silently dropping them.**
+
+### 11.7 Mentions + notification center
+
+| Method | Path | Auth / Perm | Response |
+|---|---|---|---|
+| POST | `/api/v1/tickets/{id}/comments` | Bearer `tickets:comment` | `TicketCommentOut` — body `{body, is_internal, mentions: [user_id]}`; mentions are validated server-side (org member, verified, active, can view the ticket) and honored on internal notes only; requesters cannot create internal notes; one `ticket_mentions` row + one `mention` notification per uniquely mentioned user, created in the same transaction as the comment |
+| GET | `/api/v1/tickets/{id}/mentions/autocomplete?q=` | Bearer `tickets:comment` | `MentionAutocompleteOut[]` — active verified org technicians who can view the ticket; never cross-tenant |
+| GET | `/api/v1/notifications/unread-count` | Bearer | `{total, by_type: {mention: n, …}}` |
+| GET | `/api/v1/notifications?type=` | Bearer | `NotificationOut[]` — `?type=mention` filters; ticket access is revalidated on open (404 when the ticket is no longer visible) |
+
+Mention emails are sent only when the org setting
+`notifications.mention_email` is true (default false — in-app is
+primary). Public replies never trigger mentions. Internal notes are
+never emailed to requesters.
