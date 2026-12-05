@@ -1,18 +1,4 @@
-# Gitleaks allowlist — Phase 6.
-#
-# The one allowlisted finding is a TEST fixture, not a credential:
-# tests/test_phase4_c_webhooks_integrations.py:243 passes
-# secret="test-webhook-secret-..." as the HMAC signing secret for a
-# local test HTTP server. It is a made-up value that only ever signs
-# test webhook deliveries to localhost, and it is labelled "test" in
-# the value itself. It must never be copied into a real configuration.
-#
-# The allowlist is by fingerprint (commit + file + rule + line), so it
-# covers exactly that one occurrence. If the line moves, gitleaks will
-# flag it again and the fingerprint must be re-issued deliberately —
-# that is the point: a new secret-looking value must be reviewed, not
-# silently ignored.
-[allowlist]
-fingerprints = [
-  "f34778599f71ecf7376b1d9994cb5fa44f9d130e:tests/test_phase4_c_webhooks_integrations.py:generic-api-key:243",
-]
+title = "NULL API secret scanning"
+
+[extend]
+useDefault = true

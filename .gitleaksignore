@@ -1,0 +1,3 @@
+# Verified literal HMAC secret used only by the localhost webhook test.
+# Ignore this exact historical occurrence, not the file or the detector.
+493b7d36a23ff73418b8698d0ea2428e1221394e:tests/test_phase4_c_webhooks_integrations.py:generic-api-key:243

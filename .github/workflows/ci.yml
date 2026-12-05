@@ -17,12 +17,10 @@
 # AWS and spends nothing. Deployment stays in infra/ci-cd/ and is
 # gated on infrastructure approval.
 #
-# HONEST LIMITATION: this workflow has not yet run in GitHub Actions
-# (Phase 5 push is blocked by the GitHub App 403). The steps mirror
-# what runs locally (scripts/run_tests_locked.sh, pip-audit, bandit,
-# gitleaks) and must be watched on the first real run.
-
 name: API CI
+
+permissions:
+  contents: read
 
 on:
   push:
@@ -35,6 +33,7 @@ on:
       - "requirements.txt"
       - "pyproject.toml"
       - ".gitleaks.toml"
+      - ".gitleaksignore"
       - ".github/workflows/ci.yml"
   pull_request:
     paths:
@@ -45,11 +44,12 @@ on:
       - "requirements.txt"
       - "pyproject.toml"
       - ".gitleaks.toml"
+      - ".gitleaksignore"
       - ".github/workflows/ci.yml"
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
@@ -82,33 +82,42 @@ jobs:
       NULL_JWT_SECRET: ci-only-test-secret-that-is-long-enough-0123456789
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install dependencies
+      - name: Install PostgreSQL 16 client tools
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install -e . --no-deps
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client-16
+          pg_dump --version
+          pg_restore --version
+      - name: Install locked dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements.txt
+          .venv/bin/python -m pip install -e . --no-deps
       - name: Lint (ruff)
-        run: ruff check app tests scripts
+        run: .venv/bin/ruff check app tests scripts
       - name: OpenAPI completeness
-        run: python scripts/check_openapi.py
+        run: .venv/bin/python scripts/check_openapi.py
       - name: Full test suite (locked)
         run: bash scripts/run_tests_locked.sh -q
       - name: Backup / restore round-trip
-        run: bash scripts/test_backup_restore.sh
+        run: bash scripts/run_tests_locked.sh -q tests/test_phase5_backup.py
 
   security:
     # Dependency vulnerabilities, SAST, and secret scanning. Runs in
     # parallel with `test`; it needs no database or Redis.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           # gitleaks scans the full history; a shallow clone would
           # only see the latest commit.
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -127,9 +136,5 @@ jobs:
         # Accepted Medium findings carry a `# nosec` comment with a
         # written justification in the code (see docs/DECISIONS.md).
         run: bandit -r app -ll
-      - name: Secret scanning (gitleaks)
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          config-path: .gitleaks.toml
+      - name: Secret scanning (full Git history)
+        run: bash scripts/run_secret_scan.sh
