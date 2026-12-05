@@ -25,6 +25,7 @@ from app.schemas import (
     MfaVerifyRequest,
     OrganizationRegisterOut,
     OrganizationRegisterRequest,
+    PasswordChangeRequest,
     PasswordResetConfirm,
     PasswordResetRequest,
     RefreshRequest,
@@ -34,6 +35,7 @@ from app.schemas import (
 )
 from app.security import decode_local_token, hash_token
 from app.services import auth_service, registration_service
+from app.services.auth_service import RefreshTokenReuseError, SuspendedOrganizationError
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
@@ -56,6 +58,7 @@ def _to_login_response(result: auth_service.LoginResult) -> LoginResponse:
         refresh_token=result.refresh_token,
         mfa_token=result.mfa_token,
         org_select_token=result.org_select_token,
+        password_change_token=result.password_change_token,
         user_id=result.user_id,
         organizations=result.organizations,
     )
@@ -66,6 +69,8 @@ def _to_login_response(result: auth_service.LoginResult) -> LoginResponse:
 def login(request: Request, body: LoginRequest, session: Session = Depends(get_db)):
     try:
         result = auth_service.login(session, body.email, body.password, _client_ip(request), _user_agent(request))
+    except SuspendedOrganizationError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
     session.commit()
@@ -79,6 +84,8 @@ def mfa_challenge(request: Request, body: MfaChallengeRequest, session: Session 
         result = auth_service.complete_mfa(
             session, body.mfa_token, body.code, _client_ip(request), _user_agent(request)
         )
+    except SuspendedOrganizationError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     except (ValueError, jwt.InvalidTokenError) as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
     session.commit()
@@ -99,6 +106,8 @@ def select_organization(request: Request, body: SelectOrganizationRequest, sessi
         result = auth_service.select_organization(
             session, uuid.UUID(claims.sub), body.organization_id, _client_ip(request), _user_agent(request)
         )
+    except SuspendedOrganizationError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     session.commit()
@@ -116,6 +125,8 @@ def switch_organization(request: Request, body: SwitchOrganizationRequest, sessi
         result = auth_service.select_organization(
             session, as_uuid(found["user_id"]), body.organization_id, _client_ip(request), _user_agent(request)
         )
+    except SuspendedOrganizationError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     session.commit()
@@ -127,6 +138,14 @@ def switch_organization(request: Request, body: SwitchOrganizationRequest, sessi
 def refresh(request: Request, body: RefreshRequest, session: Session = Depends(get_db)):
     try:
         result = auth_service.refresh(session, body.refresh_token, _client_ip(request), _user_agent(request))
+    except SuspendedOrganizationError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except RefreshTokenReuseError:
+        # The session family was already revoked in the service; commit
+        # before returning 401 so the revocation survives (get_db rolls
+        # back on exceptions).
+        session.commit()
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired refresh token")
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
     session.commit()
@@ -155,6 +174,21 @@ def confirm_password_reset(body: PasswordResetConfirm, session: Session = Depend
     try:
         auth_service.reset_password(session, body.token, body.new_password)
     except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    session.commit()
+    return {"status": "ok"}
+
+
+@router.post("/password-change")
+def password_change(body: PasswordChangeRequest, session: Session = Depends(get_db)):
+    """Complete a forced password change (Phase 6). The caller presents
+    the password_change_token from a login that returned
+    status=password_change_required; on success the flag is cleared, all
+    sessions are revoked, and the user signs in again with the new
+    password."""
+    try:
+        auth_service.change_password(session, body.password_change_token, body.new_password)
+    except (ValueError, jwt.InvalidTokenError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     session.commit()
     return {"status": "ok"}

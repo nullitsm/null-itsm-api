@@ -12,7 +12,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -20,6 +20,8 @@ from sqlalchemy.orm import Session
 from app import audit as audit_mod
 from app.deps import Principal, get_db, get_user_principal, require_permission
 from app.models.itsm import Notification
+from app.models.ticket import Ticket
+from app.services import visibility
 from app.services.itsm_service import get_org_row
 
 router = APIRouter(prefix="/api/v1/notifications", tags=["notifications"])
@@ -63,24 +65,67 @@ def _own_or_404(session: Session, principal: Principal, notification_id: uuid.UU
     row = get_org_row(session, Notification, notification_id, principal.organization_id)
     if row.user_id != principal.user_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    _revalidate_ticket_access(session, principal, row)
     return row
+
+
+def _revalidate_ticket_access(session: Session, principal: Principal, row: Notification) -> None:
+    """Revalidate ticket access when a notification is opened (spec 8).
+
+    A mention or assignment notification is created only for users
+    who can access the ticket at the time — but access can change
+    (reassigned away, removed from the team). Opening a notification
+    whose ticket is no longer visible is a 404, never a leak.
+    """
+    if row.resource_type != "ticket" or row.resource_id is None:
+        return
+    ticket = session.get(Ticket, row.resource_id)
+    if ticket is None or ticket.organization_id != principal.organization_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    if not visibility.user_can_view_ticket(
+        session, principal.organization_id, principal.user_id, ticket
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
 
 
 @router.get("", response_model=list[NotificationOut])
 def list_notifications(
+    type: str | None = Query(None),
     session: Session = Depends(get_db),
     principal: Principal = Depends(require_permission("notifications:read")),
     _user: Principal = Depends(get_user_principal),
 ):
-    rows = session.execute(
-        select(Notification)
-        .where(
-            Notification.organization_id == principal.organization_id,
-            Notification.user_id == principal.user_id,
-        )
-        .order_by(Notification.created_at.desc())
-    ).scalars()
+    query = select(Notification).where(
+        Notification.organization_id == principal.organization_id,
+        Notification.user_id == principal.user_id,
+    )
+    if type is not None:
+        query = query.where(Notification.type == type)
+    rows = session.execute(query.order_by(Notification.created_at.desc())).scalars()
     return [_out(n) for n in rows]
+
+
+@router.get("/unread-count", summary="Get the unread notification count")
+def unread_count(
+    session: Session = Depends(get_db),
+    principal: Principal = Depends(require_permission("notifications:read")),
+    _user: Principal = Depends(get_user_principal),
+) -> dict:
+    """Unread count for the bell badge, broken down by type (the
+    ``mention`` count drives the @mention unread indicator)."""
+    rows = list(
+        session.execute(
+            select(Notification).where(
+                Notification.organization_id == principal.organization_id,
+                Notification.user_id == principal.user_id,
+                Notification.read_at.is_(None),
+            )
+        ).scalars()
+    )
+    by_type: dict[str, int] = {}
+    for row in rows:
+        by_type[row.type] = by_type.get(row.type, 0) + 1
+    return {"unread": len(rows), "by_type": by_type}
 
 
 @router.post("/read-all", response_model=list[NotificationOut])

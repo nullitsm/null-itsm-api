@@ -27,19 +27,23 @@ from app.database import as_uuid, set_rls_context
 from app.deps import Forbidden, Unauthorized, get_bearer_token, get_db
 from app.models.email_portal import PortalSession
 from app.models.itsm import CatalogItem, KnowledgeArticle, Notification, ServiceRequest
-from app.models.platform import Membership, Organization
+from app.models.platform import Organization
 from app.models.ticket import Ticket
-from app.security import decode_local_token
+from app.rate_limit import limiter
+from app.security import decode_local_token, issue_mfa_token
+from app.services import auth_service
 from app.services.portal_service import (
     PortalPrincipal,
-    authenticate_portal_user,
+    complete_portal_mfa,
     issue_portal_access_token,
     load_portal_permissions,
     next_request_number,
     next_ticket_number,
     org_branding,
     portal_token_hash,
+    resolve_portal_org,
     user_profile,
+    verify_portal_password,
 )
 
 router = APIRouter(prefix="/api/v1/portal", tags=["portal"])
@@ -54,6 +58,12 @@ _VALID_PRIORITIES = {"low", "medium", "high", "critical"}
 class PortalLoginRequest(BaseModel):
     email: str
     password: str = Field(min_length=1)
+    organization_id: uuid.UUID | None = None
+
+
+class PortalMfaChallengeRequest(BaseModel):
+    mfa_token: str
+    code: str = Field(min_length=6, max_length=6)
     organization_id: uuid.UUID | None = None
 
 
@@ -167,6 +177,9 @@ def get_portal_principal(request: Request, session: Session = Depends(get_db)) -
     if row is None:
         raise Unauthorized("Invalid or expired portal session")
     org = session.get(Organization, org_id)
+    # Phase 5: a suspended organization cannot use the portal either.
+    if org is not None and not org.is_active:
+        raise Forbidden("This organization is suspended — contact NULL support")
     permissions = load_portal_permissions(session, user_id, org_id)
     return PortalPrincipal(
         user_id=user_id,
@@ -197,26 +210,13 @@ def _client_ip(request: Request) -> str | None:
 # --- Auth ------------------------------------------------------------------
 
 
-@router.post("/auth/login")
-def portal_login(request: Request, body: PortalLoginRequest, session: Session = Depends(get_db)):
-    try:
-        user, membership = authenticate_portal_user(session, body.email, body.password)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
-    org_id = membership.organization_id
-    if body.organization_id is not None:
-        chosen = session.execute(
-            select(Membership).where(
-                Membership.user_id == as_uuid(user["id"]),
-                Membership.organization_id == body.organization_id,
-                Membership.status == "active",
-            )
-        ).scalar_one_or_none()
-        if chosen is None:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, detail="No active membership in this organization"
-            )
-        org_id = body.organization_id
+def _finish_portal_login(session: Session, request: Request, user: dict, org_id: uuid.UUID) -> dict:
+    """Mint the portal session for a verified user (password or MFA).
+
+    Issues the 60-minute ``portal_access`` token, stores its hash in
+    ``portal_sessions``, audits ``portal.login``, and commits. Returns
+    the login response body.
+    """
     user_id = as_uuid(user["id"])
     set_rls_context(session, org_id, user_id)
     access_token = issue_portal_access_token(user_id, org_id, user["email"])
@@ -244,12 +244,96 @@ def portal_login(request: Request, body: PortalLoginRequest, session: Session = 
     )
     session.commit()
     return {
+        "status": "ok",
         "access_token": access_token,
         "token_type": "bearer",
         "expires_in": 3600,
         "user_id": str(user_id),
         "organization_id": str(org_id),
     }
+
+
+@router.post("/auth/login")
+@limiter.limit("10/minute")
+def portal_login(request: Request, body: PortalLoginRequest, session: Session = Depends(get_db)):
+    """Password step of portal sign-in.
+
+    Phase 6: the endpoint carries the same protections as the main
+    login — a 10/minute IP rate limit and the per-account progressive
+    throttle (delays, not lockout). MFA-enabled users get
+    ``mfa_required`` + a short-lived ``mfa_token`` and NO session; they
+    complete MFA at ``POST /portal/auth/mfa``.
+    """
+    from app.services import login_throttle
+
+    login_throttle.throttle_before_login(body.email)
+    user = verify_portal_password(session, body.email, body.password)
+    if user is None:
+        login_throttle.record_failed_login(body.email)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
+    login_throttle.clear_failed_logins(body.email)
+    if user["mfa_enabled"]:
+        return {
+            "status": "mfa_required",
+            "mfa_token": issue_mfa_token(user["id"], user["email"]),
+        }
+    try:
+        org_id = resolve_portal_org(session, as_uuid(user["id"]), body.organization_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    return _finish_portal_login(session, request, user, org_id)
+
+
+@router.post("/auth/mfa")
+@limiter.limit("10/minute")
+def portal_mfa_challenge(request: Request, body: PortalMfaChallengeRequest, session: Session = Depends(get_db)):
+    """TOTP step of portal sign-in for MFA-enabled users.
+
+    The ``mfa_token`` comes from ``POST /portal/auth/login`` (it proves
+    the password step passed). A wrong code is a 401 and is audited;
+    the portal session is minted only after the code verifies.
+    """
+    try:
+        user = complete_portal_mfa(session, body.mfa_token, body.code)
+    except (ValueError, jwt.InvalidTokenError):
+        # Audit the failed MFA attempt against the user's first org
+        # when the token decodes (mirrors the main login's MFA failure
+        # audit). The RLS context must carry that org — the
+        # audit_logs INSERT policy requires organization_id to equal
+        # the current org — and the row is committed here, because the
+        # 401 below would otherwise roll it back with the transaction
+        # (the main login's failure audits are lost exactly that way;
+        # see docs/DECISIONS.md).
+        try:
+            claims = decode_local_token(body.mfa_token, expected_type="mfa")
+            failed_user = auth_service._lookup_user_by_email(session, claims.email)
+        except Exception:
+            failed_user = None
+        if failed_user is not None:
+            failed_id = as_uuid(failed_user["id"])
+            # The membership lookup needs the user in the RLS context
+            # (the memberships SELECT policy matches on user_id); the
+            # audit INSERT then needs the org in the context.
+            set_rls_context(session, None, failed_id)
+            org_id = auth_service._first_org_id(session, failed_id)
+            if org_id is not None:
+                set_rls_context(session, org_id, failed_id)
+                audit_mod.write_audit(
+                    session,
+                    organization_id=org_id,
+                    actor_id=failed_id,
+                    action=audit_mod.AUTH_MFA_FAILED,
+                    resource_type="session",
+                    resource_id=str(failed_id),
+                    outcome="failure",
+                )
+                session.commit()
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid MFA code")
+    try:
+        org_id = resolve_portal_org(session, as_uuid(user["id"]), body.organization_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    return _finish_portal_login(session, request, user, org_id)
 
 
 @router.post("/auth/logout")

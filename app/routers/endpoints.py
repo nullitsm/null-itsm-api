@@ -31,7 +31,7 @@ from app.audit import (
 )
 from app.deps import Principal, get_db, get_principal, require_permission
 from app.models.endpoints import AgentJob, AgentRelease, Endpoint, EndpointInventory, EnrollmentToken
-from app.services import agent_service, endpoint_service
+from app.services import agent_service, endpoint_service, subscription_service
 
 UTC = timezone.utc
 
@@ -551,6 +551,10 @@ def revoke_endpoint(
         resource_id=str(endpoint.id),
         outcome="success",
         metadata={"hostname": endpoint.hostname},
+    )
+    # Phase 5: the endpoint seat is released in the usage feed.
+    subscription_service.record_usage_event(
+        session, principal.organization_id, "endpoints", -1, "endpoint.revoke"
     )
     out = _endpoint_out(endpoint)
     session.commit()

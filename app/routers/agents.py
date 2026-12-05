@@ -25,7 +25,7 @@ from app.database import set_rls_context
 from app.deps import get_db
 from app.device_auth import DevicePrincipal, ensure_device_matches_path, get_device_principal
 from app.models.endpoints import AgentJob, Endpoint, EndpointInventory
-from app.services import agent_service, webhook_service
+from app.services import agent_service, subscription_service, webhook_service
 
 UTC = timezone.utc
 
@@ -155,6 +155,13 @@ def enroll(body: EnrollRequest, session: Session = Depends(get_db)):
     # and INSERT ... RETURNING is checked against the SELECT policy).
     device_id = uuid.uuid4()
     set_rls_context(session, org_id, None)
+    # Phase 5: endpoint cap (403 with machine-readable detail when the
+    # plan limit would be exceeded). Checked before anything is created,
+    # so the enrollment token is NOT consumed on denial.
+    try:
+        subscription_service.check_limit(session, org_id, "endpoints", delta=1)
+    except subscription_service.LimitExceeded as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=exc.detail())
     raw_device_token = secrets.token_urlsafe(32)
     endpoint = Endpoint(
         id=device_id,
@@ -170,6 +177,8 @@ def enroll(body: EnrollRequest, session: Session = Depends(get_db)):
     )
     session.add(endpoint)
     session.flush()
+    # Phase 5: meter the enrollment in the usage feed.
+    subscription_service.record_usage_event(session, org_id, "endpoints", 1, "endpoint.enroll")
     # Atomic consume: only the first enrollment on this token wins.
     # (The endpoint row must exist first: used_endpoint_id is an FK.)
     consumed = session.execute(

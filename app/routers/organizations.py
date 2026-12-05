@@ -2,10 +2,11 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import audit as audit_mod
 from app.deps import (
     Forbidden,
     Principal,
@@ -19,6 +20,7 @@ from app.models.auth import Invitation
 from app.models.email import EmailDelivery
 from app.models.platform import Organization, User
 from app.models.registration import DevEmailOutbox
+from app.rate_limit import limiter
 from app.schemas import (
     DepartmentCreate,
     DepartmentOut,
@@ -35,11 +37,12 @@ from app.schemas import (
     OrganizationUpdate,
     OutboxOut,
     PolicyUpdate,
+    PriorityMatrixIn,
     TeamCreate,
     TeamOut,
 )
 from app.services import email as email_service
-from app.services import onboarding_service, org_service
+from app.services import intake_service, onboarding_service, org_service, subscription_service
 
 router = APIRouter(prefix="/api/v1/organizations", tags=["organizations"])
 
@@ -153,8 +156,67 @@ def update_member(
             membership.expires_at = body.expires_at
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    # Team membership (ticket workstream): department/team assignment
+    # drives the view_team visibility tier. A supplied id must belong
+    # to this org; null clears the assignment. Absent keys are left
+    # unchanged — but a status-only PATCH still goes through this
+    # endpoint, so "absent" is detected via the request body keys.
+    _apply_team_assignment(session, org_id, membership, body, principal.user_id)
     session.commit()
     return {"status": "ok", "membership_status": membership.status}
+
+
+def _apply_team_assignment(
+    session: Session,
+    org_id: uuid.UUID,
+    membership,
+    body: MembershipStatusUpdate,
+    actor_id: uuid.UUID | None,
+) -> None:
+    """Apply department_id/team_id from a member PATCH (ticket workstream).
+
+    The request body is re-read for key presence because the schema
+    defaults both fields to None: a missing key means "unchanged",
+    an explicit null means "clear"."""
+    from app.models.registration import Department, Team
+
+    if "department_id" in body.model_fields_set:
+        if body.department_id is None:
+            membership.department_id = None
+        else:
+            dept = session.get(Department, body.department_id)
+            if dept is None or dept.organization_id != org_id:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Department not found in this organization",
+                )
+            membership.department_id = body.department_id
+    if "team_id" in body.model_fields_set:
+        if body.team_id is None:
+            membership.team_id = None
+        else:
+            team = session.get(Team, body.team_id)
+            if team is None or team.organization_id != org_id:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Team not found in this organization",
+                )
+            membership.team_id = body.team_id
+    if "department_id" in body.model_fields_set or "team_id" in body.model_fields_set:
+        audit_mod.write_audit(
+            session,
+            organization_id=org_id,
+            actor_id=actor_id,
+            action=audit_mod.MEMBER_TEAM_UPDATED,
+            resource_type="membership",
+            resource_id=str(membership.id),
+            outcome="success",
+            metadata={
+                "user_id": str(membership.user_id),
+                "department_id": str(membership.department_id) if membership.department_id else None,
+                "team_id": str(membership.team_id) if membership.team_id else None,
+            },
+        )
 
 
 @router.post("/{org_id}/members/{user_id}/remove", response_model=MemberRemoveOut)
@@ -190,6 +252,80 @@ def remove_member(
 
 
 # --- Least-privilege policy -------------------------------------------------
+
+
+@router.get("/{org_id}/priority-matrix", summary="Get the org priority matrix")
+def get_priority_matrix(
+    org_id: uuid.UUID,
+    session: Session = Depends(get_db),
+    principal: Principal = Depends(require_permission("sla:manage")),
+):
+    """The org's effective impact x urgency -> priority matrix: stored
+    overrides merged over the default matrix. Intake uses this matrix
+    on the backend; the frontend never computes priority itself.
+
+    Requires ``sla:manage``.
+    """
+    if org_id != principal.organization_id:
+        raise Forbidden("Organization mismatch")
+    org = session.get(Organization, org_id)
+    if org is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found")
+    matrix = intake_service.get_priority_matrix(org)
+    stored = (org.settings or {}).get("priority_matrix") or {}
+    return {"organization_id": str(org.id), "matrix": matrix, "overrides": stored}
+
+
+@router.put("/{org_id}/priority-matrix", summary="Set the org priority matrix")
+def set_priority_matrix(
+    org_id: uuid.UUID,
+    body: PriorityMatrixIn,
+    session: Session = Depends(get_db),
+    principal: Principal = Depends(require_permission("sla:manage")),
+):
+    """Replace the org's priority-matrix overrides (the full effective
+    matrix is returned). Keys must be ``<impact>:<urgency>`` pairs from
+    the default matrix; values must be low/medium/high/critical. An
+    empty object clears all overrides back to the default matrix.
+
+    Requires ``sla:manage``.
+    """
+    if org_id != principal.organization_id:
+        raise Forbidden("Organization mismatch")
+    org = session.get(Organization, org_id)
+    if org is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found")
+    for key, value in body.matrix.items():
+        if key not in intake_service.DEFAULT_PRIORITY_MATRIX:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unknown matrix key: {key}"
+            )
+        if value not in ("low", "medium", "high", "critical"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid priority: {value}"
+            )
+    settings = dict(org.settings or {})
+    settings["priority_matrix"] = dict(body.matrix)
+    org.settings = settings
+    audit_mod.write_audit(
+        session,
+        organization_id=org.id,
+        actor_id=principal.user_id,
+        action=audit_mod.PRIORITY_MATRIX_UPDATED,
+        resource_type="organization",
+        resource_id=str(org.id),
+        outcome="success",
+        metadata={"overrides": dict(body.matrix)},
+    )
+    # Build the response BEFORE commit: the RLS context dies at commit,
+    # so reading org.settings afterwards would fail on refresh.
+    out = {
+        "organization_id": str(org.id),
+        "matrix": intake_service.get_priority_matrix(org),
+        "overrides": dict(body.matrix),
+    }
+    session.commit()
+    return out
 
 
 @router.get("/{org_id}/policy")
@@ -250,7 +386,9 @@ def _delivery_row_dict(session: Session, result) -> dict | None:
 
 
 @router.post("/{org_id}/invitations", response_model=InvitationOut, status_code=status.HTTP_201_CREATED)
+@limiter.limit("10/minute")
 def invite(
+    request: Request,
     org_id: uuid.UUID,
     body: InviteRequest,
     session: Session = Depends(get_db),
@@ -273,6 +411,8 @@ def invite(
     except email_service.EmailConfigurationError as exc:
         # Provider selected but no key: fail loudly, create nothing.
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except subscription_service.LimitExceeded as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=exc.detail())
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     delivery_out = _delivery_row_dict(session, delivery)
