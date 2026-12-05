@@ -1,6 +1,7 @@
 """Model registry — importing this module registers every model."""
 
 from app.models.access import AccessApproval, AccessReview
+from app.models.ai import AiSuggestion
 from app.models.audit import AuditLog
 from app.models.auth import AuthSession, Invitation, InvitationRole, PasswordReset
 from app.models.base import Base
@@ -98,6 +99,7 @@ from app.models.linking import (
     StatusPageIncident,
     StatusPageIncidentUpdate,
 )
+from app.models.ops import OpsAlert, OpsAlertRule
 from app.models.patching import (
     Patch,
     PatchDeployment,
@@ -126,6 +128,13 @@ from app.models.registration import (
 )
 from app.models.reporting import Dashboard, DashboardWidget, Report, ScheduledReport
 from app.models.sla import BusinessHours, EscalationEvent, EscalationRule, SlaBreach, SlaPolicy
+from app.models.subscriptions import (
+    BillingProvider,
+    OrgSubscription,
+    SubscriptionPlan,
+    UsageEvent,
+    UsageSnapshot,
+)
 from app.models.ticket import Ticket, TicketCounter
 from app.models.vulnerabilities import (
     CveCatalog,
@@ -149,6 +158,7 @@ __all__ = [
     "AccessCertification",
     "AccessReview",
     "AgentJob",
+    "AiSuggestion",
     "AgentRelease",
     "ApiCredential",
     "ApiKey",
@@ -160,6 +170,7 @@ __all__ = [
     "AutomationRule",
     "AutomationRun",
     "Base",
+    "BillingProvider",
     "BusinessHours",
     "CatalogCategory",
     "CatalogItem",
@@ -218,7 +229,10 @@ __all__ = [
     "NetworkInterface",
     "NetworkMetric",
     "Notification",
+    "OpsAlert",
+    "OpsAlertRule",
     "OrgOnboarding",
+    "OrgSubscription",
     "Organization",
     "PasswordReset",
     "Patch",
@@ -257,6 +271,7 @@ __all__ = [
     "SlaPolicy",
     "StatusPageIncident",
     "StatusPageIncidentUpdate",
+    "SubscriptionPlan",
     "Survey",
     "SurveyResponse",
     "Team",
@@ -268,6 +283,8 @@ __all__ = [
     "TicketLink",
     "TicketTemplate",
     "TopologyLink",
+    "UsageEvent",
+    "UsageSnapshot",
     "User",
     "UserRole",
     "Vendor",

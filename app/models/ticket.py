@@ -15,7 +15,7 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import Boolean, ForeignKey, Integer, String, Text, UniqueConstraint
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, created_at_col, tz_col, updated_at_col, uuid_pk
@@ -44,6 +44,39 @@ class Ticket(Base):
     assignee_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    # --- Ticket workstream (migration 0024) ------------------------------
+    # Assignment: which group (if any) owns the ticket and the lifecycle
+    # state — unassigned | group_assigned | technician_assigned. The
+    # ticket starts unassigned in the org's central queue; assignment
+    # history lives in ticket_assignment_history (append-only).
+    assignment_group_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("assignment_groups.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    assignment_state: Mapped[str] = mapped_column(String(20), nullable=False, server_default="unassigned")
+    # Intake source: portal | email | technician | api.
+    source: Mapped[str] = mapped_column(String(20), nullable=False, server_default="portal")
+    # Intake fields: request type (incident | service_request | problem),
+    # subcategory, affected service, affected asset, impact/urgency.
+    # Priority is always computed on the backend from impact/urgency
+    # via the org priority matrix — never trusted from the client.
+    request_type: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    subcategory: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    affected_service: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    affected_asset_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("assets.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    # low | medium | high (nullable on pre-workstream rows)
+    impact: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    urgency: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    # Per-field provenance: {"title": "user_provided", "impact":
+    # "auto_populated", "category": "system_inferred"}.
+    field_provenance: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default="{}")
+    # The original intake submission, preserved verbatim for audit.
+    original_submission: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # Email classification outcome: {"rule_id", "rule_name",
+    # "confidence": "rule", "fields": {...}} — rules only; no AI
+    # provider is connected, so confidence is never an AI score.
+    classification: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default="{}")
     # --- SLA state (added by migration 0005) --------------------------------
     # sla_policy_id is a plain UUID column with NO foreign key: the
     # sla_policies table is created in the same migration and the column

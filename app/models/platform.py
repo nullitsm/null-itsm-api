@@ -72,6 +72,9 @@ class User(Base):
     # In this codebase it is stored as an opaque string; the value is a
     # base32 TOTP secret, never a password.
     mfa_secret: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Phase 6: provisioned accounts (created by another admin with an
+    # admin-chosen password) must change their password on first sign-in.
+    must_change_password: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
     last_login_at: Mapped[datetime | None] = tz_col()
     created_at: Mapped[datetime] = created_at_col()
     updated_at: Mapped[datetime] = updated_at_col()
@@ -93,6 +96,16 @@ class Membership(Base):
     # active | invited | suspended
     status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="active")
     is_owner: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
+    # Org structure for the member (ticket workstream, migration 0024):
+    # drives the tickets.view_team visibility tier and the intake
+    # requester summary. Nullable — members without an assigned team
+    # see only their own tickets under view_team.
+    department_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("departments.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    team_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("teams.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     # Access expiration: when set, the membership is suspended automatically
     # once this time passes (Celery task). NULL = no expiration.
     expires_at: Mapped[datetime | None] = tz_col()

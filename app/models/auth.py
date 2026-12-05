@@ -34,6 +34,10 @@ class AuthSession(Base):
     refresh_token_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     expires_at: Mapped[datetime] = tz_col(nullable=False)
     revoked_at: Mapped[datetime | None] = tz_col()
+    # Phase 6: why the token was revoked — rotated | logged_out |
+    # revoked. Only a rotated token presented again is treated as
+    # reuse (possible theft) and triggers family revocation.
+    revoked_reason: Mapped[str | None] = mapped_column(String(20), nullable=True)
     ip_address: Mapped[str | None] = mapped_column(String(45), nullable=True)
     user_agent: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = created_at_col()

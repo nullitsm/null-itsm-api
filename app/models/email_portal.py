@@ -38,8 +38,14 @@ class EmailMailbox(Base):
     port: Mapped[int] = mapped_column(Integer, nullable=False, server_default="993")
     use_tls: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true")
     username: Mapped[str] = mapped_column(String(255), nullable=False)
-    # Fernet-encrypted (app.crypto). NEVER plaintext.
-    password_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
+    # Fernet-encrypted (app.crypto). NEVER plaintext. NULL for OAuth
+    # mailboxes (protocol "gmail"): those authenticate with the
+    # mailbox_oauth_tokens row referenced below, not a password.
+    password_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # OAuth token row for Gmail mailboxes (NULL for IMAP mailboxes).
+    oauth_token_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("mailbox_oauth_tokens.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     folder: Mapped[str] = mapped_column(String(100), nullable=False, server_default="INBOX")
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true")
     last_poll_at: Mapped[datetime | None] = tz_col()
@@ -71,6 +77,10 @@ class EmailMessage(Base):
     direction: Mapped[str] = mapped_column(String(20), nullable=False, server_default="inbound")
     # received | processed | failed | replied
     status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="received")
+    # Why a received message has no ticket yet (ticket workstream):
+    # e.g. "unknown_sender" — shown to admins for triage. NULL when
+    # the message was processed into a ticket or a reply.
+    review_reason: Mapped[str | None] = mapped_column(String(100), nullable=True)
     ticket_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("tickets.id", ondelete="SET NULL"), nullable=True, index=True
     )

@@ -46,6 +46,10 @@ class PlatformUser(Base):
     # TOTP secret, encrypted at rest in production (Secrets Manager/KMS).
     # Stored as an opaque base32 string, never a password.
     mfa_secret: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Phase 6: provisioned platform administrators must change their
+    # password on first sign-in (the password was chosen by another
+    # admin, not by the user).
+    must_change_password: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
     # How this identity was created: bootstrap | invited | sso.
     source: Mapped[str] = mapped_column(String(20), nullable=False, server_default="invited")
     # approved | pending_review. Accounts that cannot be classified safely
@@ -138,6 +142,10 @@ class PlatformSession(Base):
     refresh_token_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     expires_at: Mapped[datetime] = tz_col(nullable=False)
     revoked_at: Mapped[datetime | None] = tz_col()
+    # Phase 6: why the token was revoked — rotated | logged_out |
+    # revoked. Only a rotated token presented again is treated as
+    # reuse (possible theft) and triggers family revocation.
+    revoked_reason: Mapped[str | None] = mapped_column(String(20), nullable=True)
     # True when the session was established with MFA verified (MFA challenge,
     # or a login by a user with MFA disabled — nothing to step up from).
     # The refresh flow copies this into the new access token's `mfa` claim,
