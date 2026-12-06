@@ -188,7 +188,7 @@ def test_dev_invite_returns_accept_url_and_dev_delivery(client):
     reg = _register(client, "Dev Mode Org")
     invited = _invite(client, reg, _uniq("dev-tech"))
     assert invited["accept_url"], "dev mode must return the accept link"
-    assert "/invite/accept?token=" in invited["accept_url"]
+    assert "/invite/accept/?token=" in invited["accept_url"]
     delivery = invited["delivery"]
     assert delivery is not None
     assert delivery["status"] == "dev_recorded"
