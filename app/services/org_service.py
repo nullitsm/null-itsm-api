@@ -239,7 +239,7 @@ def invite_technician(
     session.flush()
     for role in role_list:
         session.add(InvitationRole(invitation_id=invitation.id, role_id=role.id, organization_id=org.id))
-    accept_url = f"{settings.app_url}/invite/accept?token={token}"
+    accept_url = f"{settings.app_url.rstrip('/')}/invite/accept/?token={token}"
     delivery = email_service.send_invitation_email(
         email,
         org.name,
@@ -293,7 +293,7 @@ def resend_invitation(
     token = new_opaque_token()
     invitation.token_hash = hash_token(token)
     invitation.expires_at = datetime.now(UTC) + timedelta(days=settings.invitation_days)
-    accept_url = f"{settings.app_url}/invite/accept?token={token}"
+    accept_url = f"{settings.app_url.rstrip('/')}/invite/accept/?token={token}"
     inviter = session.get(User, actor_id)
     role_names = [
         r.name
